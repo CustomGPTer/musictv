@@ -1,6 +1,6 @@
 # Music TV security and privacy notes
 
-These notes describe Music TV 1.0.0: what leaves the TV, what stays on it, and how the parts that talk to other things are kept safe.
+These notes describe Music TV 1.0.1: what leaves the TV, what stays on it, and how the parts that talk to other things are kept safe.
 
 ## What leaves the TV
 
@@ -16,7 +16,7 @@ There are no adverts, analytics, crash reports or accounts, and no Music TV serv
 
 ## What stays on the TV
 
-Profiles, songs, playlists, channels, history, searches, mixes and settings are in the app's own storage, which other apps can't read. They are not encrypted by Music TV beyond what the TV itself does. PINs are kept only as a scrambled code. A PIN keeps a profile private from other people using the TV; it isn't protection against someone who takes the TV apart. Backups are plain files you choose to make, with history and PINs left out.
+Profiles, songs, playlists, channels, history, searches, mixes and settings are in the app's own storage, which other apps can't read. They are not encrypted by Music TV beyond what the TV itself does. PINs, and the recovery code shown once when a PIN is made, are kept only as scrambled codes. A PIN keeps a profile private from other people using the TV; it isn't protection against someone who takes the TV apart. Backups are plain files, made when you ask and once a week (which you can switch off), with history, PINs and recovery codes left out.
 
 ## Self-repair
 
@@ -33,9 +33,9 @@ Profiles, songs, playlists, channels, history, searches, mixes and settings are 
 ## The phone page and parties
 
 - It's a small web server on your home network. It isn't running until you open the phone page or start a party on the TV, or once a phone is linked, and only while Music TV is open (or a party is on). It is never announced on the network.
-- A phone is linked with a one-time code that changes every 10 minutes and after each use. The TV keeps only a scrambled copy of the phone's key, which lasts 30 days, and you can disconnect any phone.
+- A phone is linked with a one-time code that changes every 10 minutes and after each use. The TV keeps only a scrambled copy of the phone's key, which lasts 30 days from the last time it was used, and you can disconnect any phone.
 - Party guests get a separate key that can only search, add songs and vote. Every guest is signed out when the party ends.
-- Each phone controls one profile, and nothing is sent while that profile is locked.
+- Each phone controls one profile. While that profile is locked, or another one is in use, nothing is sent to the phone and none of its buttons work.
 - Your home network carries it as plain HTTP, so someone already on your Wi-Fi with the right tools could read it. It never carries your history or searches made on the TV.
 
 ## Permissions

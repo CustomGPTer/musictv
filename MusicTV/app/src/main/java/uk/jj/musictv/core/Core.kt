@@ -117,11 +117,15 @@ object Core {
     private val waiting = ArrayList<() -> Unit>()
     fun whenUnlocked(f: () -> Unit) { if (unlocked) f() else synchronized(waiting) { waiting += f } }
     fun unlock() { session.value = true; val run = synchronized(waiting) { waiting.toList().also { waiting.clear() } }; run.forEach { it() } }
-    fun lock() { session.value = false }
+    /** Whatever is open belongs to the person who had it: a menu left up would still work without their PIN. */
+    fun lock() { session.value = false; uk.jj.musictv.ui.Overlays.clear() }
 
     /** Goes up every time the profile changes, so work started for one listener is never shown to another. */
     @Volatile var profileEpoch = 0; private set
     fun switchProfile(id: String) { profileEpoch++; profiles.select(id); library = libraryFor(id); library.prune(settings.value.historyKeepDays) }
+
+    /** Fills in artists that 1.0.0 lost, from the albums the songs came from. Does nothing once there are none. */
+    fun mendNames() = scope.launch { val lib = library; for (a in lib.nameless().take(40)) { runCatching { lib.nameFrom(finder.album(a).tracks) }; kotlinx.coroutines.delay(400) } }
 
     val kids: Profile? get() = profiles.current.takeIf { it.kids }
     fun mayPlay(t: Track): Boolean = profiles.current.approves(t)

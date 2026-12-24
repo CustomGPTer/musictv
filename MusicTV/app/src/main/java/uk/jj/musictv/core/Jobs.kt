@@ -61,7 +61,7 @@ class SongsWorker(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
 class BackupWorker(c: Context, p: WorkerParameters) : CoroutineWorker(c, p) {
     override suspend fun doWork(): Result {
         if (!Core.settings.value.weeklyBackup) return Result.success()
-        return if (runCatching { Backup.save(applicationContext) }.isSuccess) { runCatching { Backup.rotate(applicationContext, Core.settings.value.backupKeep) }; Result.success() } else if (runAttemptCount < 3) Result.retry() else Result.failure()
+        return if (runCatching { Backup.save(applicationContext, weekly = true) }.isSuccess) { runCatching { Backup.rotate(applicationContext, Core.settings.value.backupKeep) }; Result.success() } else if (runAttemptCount < 3) Result.retry() else Result.failure()
     }
 }
 

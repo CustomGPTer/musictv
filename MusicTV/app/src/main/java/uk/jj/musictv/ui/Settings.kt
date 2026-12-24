@@ -286,9 +286,10 @@ private fun ProfilesPane() {
     SettingRow("Profiles", "${profiles.size} of 5", "Each person gets their own songs, playlists, history and mixes") { guardParent { Nav.go(Route.Profiles) } }
     SettingRow("Ask who's listening", help = "When Music TV opens and there's more than one profile", toggle = s.askWho) { set { it.copy(askWho = !it.askWho) } }
     Section("Grown-up PIN")
-    if (s.parentPinHash.isBlank()) SettingRow("Set a grown-up PIN", help = "Needed to leave a Kids profile, open Settings from one, or change what a child can play") { Overlays.askPin("New grown-up PIN", "Four numbers") { a -> set { it.copy(parentPinHash = Pin.hash(a)) }; Overlays.toast("Grown-up PIN set"); true } }
-    else { SettingRow("Change the PIN") { guardParent { Overlays.askPin("New grown-up PIN", "Four numbers") { a -> set { it.copy(parentPinHash = Pin.hash(a)) }; Overlays.toast("PIN changed"); true } } }
-        SettingRow("Remove the PIN") { guardParent { set { it.copy(parentPinHash = "") }; Overlays.toast("PIN removed") } } }
+    if (s.parentPinHash.isBlank()) SettingRow("Set a grown-up PIN", help = "Needed to leave a Kids profile, open Settings from one, or change what a child can play") { newPin("New grown-up PIN") { pin, code -> set { it.copy(parentPinHash = pin, parentCodeHash = code) } } }
+    else { SettingRow("Change the PIN") { guardParent { newPin("New grown-up PIN") { pin, code -> set { it.copy(parentPinHash = pin, parentCodeHash = code) } } } }
+        SettingRow("New recovery code", help = if (s.parentCodeHash.isBlank()) "This PIN has no code yet. With one, you can get back in if the PIN is forgotten" else "For when the PIN is forgotten. The old code stops working") { guardParent { if (Core.settings.value.parentPinHash.isNotBlank()) { val c = Pin.code(); set { it.copy(parentCodeHash = Pin.codeHash(c)) }; showCode(c) } } }
+        SettingRow("Remove the PIN") { guardParent { set { it.copy(parentPinHash = "", parentCodeHash = "") }; Overlays.toast("PIN removed") } } }
 }
 
 @Composable
@@ -325,7 +326,7 @@ private fun PrivacyPane() {
 private fun BackupPane() {
     val s = settings(); val ctx = LocalContext.current; val scope = rememberCoroutineScope()
     InfoNote("A backup is a file you keep: every profile's songs, playlists, artists and channels, and your settings. History and PINs are left out. To save one on your phone, use Phone and party, then More on the phone page.")
-    SettingRow("Back up now", help = "Saved on this TV, in Documents, Music TV where the TV has one") { scope.launch { val r = withContext(Dispatchers.IO) { runCatching { Backup.save(ctx).also { Backup.rotate(ctx, Core.settings.value.backupKeep) } } }; Overlays.toast(r.fold({ "Saved in $it" }, { "Couldn't save. Is the TV's storage full?" })) } }
+    SettingRow("Back up now", help = "Saved on this TV, in Documents, Music TV where the TV has one") { scope.launch { val r = withContext(Dispatchers.IO) { runCatching { Backup.save(ctx) } }; Overlays.toast(r.fold({ "Saved in $it" }, { "Couldn't save. Is the TV's storage full?" })) } }
     SettingRow("Restore a backup", help = "Adds what's in it to what's here. Nothing is removed.") {
         scope.launch {
             val l = withContext(Dispatchers.IO) { runCatching { Backup.saved(ctx) }.getOrDefault(emptyList()) }
@@ -333,12 +334,14 @@ private fun BackupPane() {
                 scope.launch {
                     val b = withContext(Dispatchers.IO) { runCatching { Backup.read(read()) } }
                     b.onFailure { Overlays.close(); Overlays.toast(it.message ?: "That backup can't be read") }.onSuccess { f ->
-                        Overlays.show(PanelSpec("Restore this backup?", listOf(PanelItem("Restore") { scope.launch { val m = withContext(Dispatchers.IO) { Backup.restore(f) }; Feed.reset(); Overlays.toast(m) } }, PanelItem("Cancel") {}), subtitle = Backup.summary(f))) }
+                        // Not tied to this screen: putting the settings back can redraw it.
+                        fun go(all: Boolean) { Core.scope.launch { val kid = Core.kids != null; val m = Backup.restore(f, all); withContext(Dispatchers.Main) { afterRestore(kid); Overlays.toast(m) } } }
+                        Overlays.show(PanelSpec("Restore this backup?", listOfNotNull(PanelItem("Songs and playlists", "This TV's settings stay as they are") { go(false) }, PanelItem("Settings too", "Theme, sound, text size and the rest. PINs stay as they are") { go(true) }.takeIf { f.settings != null }, PanelItem("Cancel") {}), subtitle = Backup.summary(f))) }
                 } } }.ifEmpty { listOf(PanelItem("No backups on this TV yet", "Close") {}) }))
         }
     }
     SettingRow("Back up every week", toggle = s.weeklyBackup) { set { it.copy(weeklyBackup = !it.weeklyBackup) } }
-    if (s.weeklyBackup) SettingRow("Keep the last", "${s.backupKeep}") { choosePanel("Keep the last", listOf(2, 4, 8, 12), { Core.settings.value.backupKeep }, { "$it backups" }) { v -> set { it.copy(backupKeep = v) } } }
+    if (s.weeklyBackup) SettingRow("Keep the last", "${s.backupKeep} weekly", "Backups you make yourself are never deleted") { choosePanel("Keep the last", listOf(2, 4, 8, 12), { Core.settings.value.backupKeep }, { "$it backups" }) { v -> set { it.copy(backupKeep = v) } } }
 }
 
 @Composable

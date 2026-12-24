@@ -86,8 +86,8 @@ private fun greeting(name: String): String {
 
 private sealed interface Recent { data class Resuming(val r: Resume, val t: Track) : Recent; data class Song(val t: Track) : Recent }
 
-private fun recents(d: LibraryData): List<Recent> = buildList {
-    val r = d.resume; r.queue.getOrNull(r.index)?.track?.let { add(Recent.Resuming(r, it)) }
+private fun recents(d: LibraryData, r: Resume): List<Recent> = buildList {
+    r.queue.getOrNull(r.index)?.track?.let { add(Recent.Resuming(r, it)) }
     d.history.map { it.track }.filter { t -> t.id != r.queue.getOrNull(r.index)?.track?.id }.take(18).forEach { add(Recent.Song(it)) }
 }
 
@@ -104,13 +104,14 @@ fun HomeScreen() {
     val loading by Feed.loading.collectAsState()
     val problem by Feed.problem.collectAsState()
     val kid = Core.kids
-    LaunchedEffect(Unit) { Feed.load(); while (true) { delay(if (Feed.problem.value != null) 20_000 else 30 * 60_000L); Feed.load() } }
+    LaunchedEffect(Unit) { Core.mendNames(); Feed.load(); while (true) { delay(if (Feed.problem.value != null) 20_000 else 30 * 60_000L); Feed.load() } }
     val d = LocalDensity.current
     val list = rememberLazyListState()
     /** True while the remote is on the top bar or the first row. */
     val upTop = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
     fun Modifier.top(yes: Boolean) = onFocusChanged { if (it.hasFocus) upTop.set(yes) }
-    val recent = remember(lib.resume, lib.history, kid) { recents(lib).filter { kid == null || kid.approves(when (it) { is Recent.Resuming -> it.t; is Recent.Song -> it.t }) } }
+    val resume by Core.library.resume.collectAsState()
+    val recent = remember(resume, lib.history, kid) { recents(lib, resume).filter { kid == null || kid.approves(when (it) { is Recent.Resuming -> it.t; is Recent.Song -> it.t }) } }
     val seenOld = remember { lib.seenReleases }
     CompositionLocalProvider(LocalBringIntoViewSpec provides remember { pivotSpec(with(d) { 86.dp.toPx() }) { upTop.get() } }) {
         LazyColumn(Modifier.fillMaxSize().background(Brush.radialGradient(listOf(pal.bg2.copy(alpha = 0.85f), Color.Transparent), center = androidx.compose.ui.geometry.Offset(with(d) { 760.dp.toPx() }, -60f), radius = with(d) { 520.dp.toPx() })),

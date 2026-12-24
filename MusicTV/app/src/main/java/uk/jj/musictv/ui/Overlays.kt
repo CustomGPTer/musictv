@@ -77,6 +77,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import uk.jj.musictv.data.Pin
 import uk.jj.musictv.ui.theme.LocalPalette
 import kotlinx.coroutines.delay
 
@@ -129,7 +130,7 @@ private fun SidePanel(p: PanelSpec) {
             Spacer(Modifier.height(14.dp))
         }
         Text(p.title, style = MaterialTheme.typography.headlineSmall, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 26.dp))
-        if (p.subtitle.isNotBlank()) Text(p.subtitle, style = MaterialTheme.typography.bodyMedium, color = pal.muted, maxLines = 4,
+        if (p.subtitle.isNotBlank()) Text(p.subtitle, style = MaterialTheme.typography.bodyMedium, color = pal.muted, maxLines = 9,
             modifier = Modifier.padding(horizontal = 26.dp, vertical = 4.dp))
         Spacer(Modifier.height(12.dp))
         val start = if (p.focusIndex >= 0) p.focusIndex else p.items.indexOfFirst { it.selected }.coerceAtLeast(0)
@@ -160,12 +161,13 @@ val KeyRows = listOf("abcdefg", "hijklmn", "opqrstu", "vwxyz-'", "1234567", "890
  * [onKey] gets a character, " " for space, "\b" for delete and "\u0000" for clear.
  */
 @Composable
-fun KeyGrid(onKey: (String) -> Unit, modifier: Modifier = Modifier, first: FocusRequester? = null, extra: @Composable (() -> Unit)? = null) {
+fun KeyGrid(onKey: (String) -> Unit, modifier: Modifier = Modifier, first: FocusRequester? = null, upper: Boolean = false, onShift: (() -> Unit)? = null, extra: @Composable (() -> Unit)? = null) {
     val pal = LocalPalette.current
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         KeyRows.forEachIndexed { r, row ->
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                row.forEachIndexed { c, ch ->
+                row.forEachIndexed { c, low ->
+                    val ch = if (upper) low.uppercaseChar() else low
                     TvSurface({ onKey(ch.toString()) }, Modifier.size(36.dp), shape = RoundedCornerShape(10.dp), scale = 1.15f, border = false,
                         requester = if (r == 0 && c == 0) first else null, color = pal.cardHi, focusColor = pal.accent) { f ->
                         Text(ch.toString(), color = if (f) pal.onAccent else pal.text, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.align(Alignment.Center))
@@ -174,7 +176,8 @@ fun KeyGrid(onKey: (String) -> Unit, modifier: Modifier = Modifier, first: Focus
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            KeyWide(Icons.Rounded.SpaceBar, "Space", 110) { onKey(" ") }
+            if (onShift != null) KeyWide(null, if (upper) "abc" else "ABC", 52, onShift)
+            KeyWide(Icons.Rounded.SpaceBar, "Space", if (onShift != null) 76 else 110) { onKey(" ") }
             KeyWide(Icons.AutoMirrored.Rounded.Backspace, "Delete", 66) { onKey("\b") }
             KeyWide(null, "Clear", 56) { onKey("\u0000") }
             extra?.invoke()
@@ -199,13 +202,13 @@ fun applyKey(text: String, k: String): String = when (k) {
     else -> (text + k).take(120)
 }
 
-/** Lets letters typed on a real keyboard (or sent from the phone link) land in the box too. */
-fun Modifier.typing(onKey: (String) -> Unit): Modifier = this.onPreviewKeyEvent { e ->
+/** Lets letters typed on a real keyboard (or sent from the phone link) land in the box too. [asTyped] keeps capitals. */
+fun Modifier.typing(asTyped: Boolean = false, onKey: (String) -> Unit): Modifier = this.onPreviewKeyEvent { e ->
     if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
     when {
         e.key == Key.Backspace || e.key == Key.Delete -> { onKey("\b"); true }
         e.key == Key.Spacebar -> { onKey(" "); true }
-        e.utf16CodePoint in 33..126 && e.key != Key.DirectionCenter && e.key != Key.Enter -> { onKey(e.utf16CodePoint.toChar().lowercase()); true }
+        e.utf16CodePoint in 33..126 && e.key != Key.DirectionCenter && e.key != Key.Enter -> { onKey(e.utf16CodePoint.toChar().toString().let { if (asTyped) it else it.lowercase() }); true }
         else -> false
     }
 }
@@ -215,10 +218,24 @@ private fun KeyboardDialog(k: KeyboardAsk) {
     val pal = LocalPalette.current
     var text by remember(k) { mutableStateOf(k.initial) }
     val first = remember { FocusRequester() }
+    // Everything asked for here is a name, so words start with a capital by themselves. ABC changes the next letter.
+    var shift by remember(k) { mutableStateOf<Boolean?>(null) }
+    val upper = shift ?: (text.isEmpty() || text.last() == ' ')
+    // The last button was a letter on a real keyboard, so Enter there means Done. After an arrow it's a remote's OK again.
+    var typed by remember(k) { mutableStateOf(false) }
+    fun done() { Overlays.keyboard = null; if (text.isNotBlank()) k.onDone(text.trim()) }
+    fun key(x: String) { text = applyKey(text, x); shift = null }
     BackHandler { Overlays.keyboard = null }
     LaunchedEffect(k) { delay(60); runCatching { first.requestFocus() } }
     LaunchedEffect(Unit) { LinkInput.text.collect { t -> if (t != null) { text = t; LinkInput.text.value = null } } }
-    Box(Modifier.fillMaxSize().trapFocus().background(pal.scrim.copy(alpha = 0.82f)).typing { text = applyKey(text, it) }, contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().trapFocus().background(pal.scrim.copy(alpha = 0.82f)).onPreviewKeyEvent { e ->
+        if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+        when (e.key) {
+            Key.Enter, Key.NumPadEnter -> if (typed) { done(); true } else false
+            Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight -> { typed = false; false }
+            else -> false
+        }
+    }.typing(asTyped = true) { typed = true; key(it) }, contentAlignment = Alignment.Center) {
         Column(Modifier.clip(RoundedCornerShape(24.dp)).background(pal.card).border(1.dp, pal.outline, RoundedCornerShape(24.dp)).padding(28.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
             Text(k.title, style = MaterialTheme.typography.headlineMedium)
@@ -228,8 +245,8 @@ private fun KeyboardDialog(k: KeyboardAsk) {
                 Text(text.ifEmpty { " " } + "▏", style = MaterialTheme.typography.titleLarge, color = pal.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.height(16.dp))
-            KeyGrid({ text = applyKey(text, it) }, first = first) {
-                KeyWide(Icons.Rounded.KeyboardReturn, "Done", 70) { Overlays.keyboard = null; if (text.isNotBlank()) k.onDone(text.trim()) }
+            KeyGrid({ key(it) }, first = first, upper = upper, onShift = { shift = !upper }) {
+                KeyWide(Icons.Rounded.KeyboardReturn, "Done", 70) { done() }
             }
             Spacer(Modifier.height(10.dp))
             Text("Tip: type on your phone instead, from Phone and party", style = MaterialTheme.typography.bodySmall, color = pal.muted)
@@ -245,6 +262,8 @@ object LinkInput { val text = kotlinx.coroutines.flow.MutableStateFlow<String?>(
 private fun PinPad(a: PinAsk) {
     val pal = LocalPalette.current
     var pin by remember(a) { mutableStateOf("") }
+    // "Forgot" turns the pad over to the eight-number code that was written down.
+    var byCode by remember(a) { mutableStateOf(false) }; val need = if (byCode) 8 else 4
     val shake = remember { Animatable(0f) }
     var wrong by remember { mutableStateOf(0) }
     val first = remember { FocusRequester() }
@@ -253,10 +272,12 @@ private fun PinPad(a: PinAsk) {
     LaunchedEffect(wrong) { if (wrong > 0) { for (x in listOf(14f, -12f, 9f, -6f, 3f, 0f)) shake.animateTo(x, tween(45)) } }
     fun press(d: String) {
         if (d == "\b") { pin = pin.dropLast(1); return }
-        if (pin.length >= 4) return
+        if (d == "?") { if (byCode || a.forgot?.hash.isNullOrBlank()) Overlays.toast(if (byCode) "Type the eight numbers you wrote down" else "No recovery code was made for this PIN") else { byCode = true; pin = ""; wrong = 0 }; return }
+        if (pin.length >= need) return
         pin += d
-        if (pin.length == 4) {
-            if (a.onDone(pin)) { if (Overlays.pin === a) Overlays.pin = null } else { pin = ""; wrong++ }
+        if (pin.length == need) {
+            if (byCode) { if (Pin.codeHash(pin) == a.forgot?.hash) { if (Overlays.pin === a) Overlays.pin = null; a.forgot.onRight() } else { pin = ""; wrong++ } }
+            else if (a.onDone(pin)) { if (Overlays.pin === a) Overlays.pin = null } else { pin = ""; wrong++ }
         }
     }
     Box(Modifier.fillMaxSize().trapFocus().background(pal.scrim.copy(alpha = 0.85f)).onPreviewKeyEvent { e ->
@@ -268,16 +289,17 @@ private fun PinPad(a: PinAsk) {
         false
     }, contentAlignment = Alignment.Center) {
         Column(Modifier.clip(RoundedCornerShape(24.dp)).background(pal.card).padding(30.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(a.title, style = MaterialTheme.typography.headlineMedium)
-            if (a.sub.isNotBlank()) Text(a.sub, style = MaterialTheme.typography.bodyMedium, color = pal.muted, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp).width(300.dp))
+            val sub = if (byCode) "The eight numbers you wrote down when this PIN was made" else a.sub
+            Text(if (byCode) "Recovery code" else a.title, style = MaterialTheme.typography.headlineMedium)
+            if (sub.isNotBlank()) Text(sub, style = MaterialTheme.typography.bodyMedium, color = pal.muted, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp).width(300.dp))
             Spacer(Modifier.height(18.dp))
             Row(Modifier.offset(x = shake.value.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                repeat(4) { i ->
+                repeat(need) { i ->
                     Box(Modifier.size(16.dp).clip(CircleShape).background(if (i < pin.length) pal.accent else pal.cardTop).border(1.5.dp, if (wrong > 0 && pin.isEmpty()) pal.danger else pal.outline, CircleShape))
                 }
             }
             Spacer(Modifier.height(20.dp))
-            val keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "\b")
+            val keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", if (a.forgot != null) "?" else "", "0", "\b")
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 keys.chunked(3).forEachIndexed { r, row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -286,6 +308,7 @@ private fun PinPad(a: PinAsk) {
                             else TvSurface({ press(k) }, Modifier.size(56.dp), shape = CircleShape, scale = 1.12f, border = false,
                                 requester = if (r == 0 && c == 0) first else null, color = pal.cardHi, focusColor = pal.accent) { f ->
                                 if (k == "\b") Icon(Icons.AutoMirrored.Rounded.Backspace, "Delete", tint = if (f) pal.onAccent else pal.text, modifier = Modifier.align(Alignment.Center).size(20.dp))
+                                else if (k == "?") Text("Forgot", color = if (f) pal.onAccent else pal.muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.align(Alignment.Center))
                                 else Text(k, color = if (f) pal.onAccent else pal.text, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Center))
                             }
                         }

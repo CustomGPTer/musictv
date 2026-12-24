@@ -43,7 +43,9 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /** One linked phone. Only a hash of its key is kept. It controls the profile it was linked from. */
@@ -55,6 +57,11 @@ object LinkDevices {
     private fun prefs() = Core.app.getSharedPreferences("musictv_link", Context.MODE_PRIVATE)
     val list = MutableStateFlow<List<LinkDevice>>(emptyList())
     private var loaded = false
+    /** A phone that hasn't been near the TV for this long is forgotten, and has to scan the code again. */
+    const val KEEP_MS = 30L * 86_400_000L
+    fun expired(d: LinkDevice, now: Long = System.currentTimeMillis()) = now - maxOf(d.addedAt, d.lastSeen) > KEEP_MS
+    /** Used today: its 30 days start again. Saved at most once an hour. */
+    @Synchronized fun seen(d: LinkDevice) { val now = System.currentTimeMillis(); if (now - d.lastSeen in 0..3_600_000L) return; list.value = list.value.map { if (it.id == d.id) it.copy(lastSeen = now) else it }; save() }
     @Synchronized fun load() { if (loaded) return; loaded = true; list.value = runCatching { json.decodeFromString(ListSerializer(LinkDevice.serializer()), prefs().getString("devices", "[]") ?: "[]") }.getOrDefault(emptyList()) }
     @Synchronized private fun save() { prefs().edit().putString("devices", json.encodeToString(ListSerializer(LinkDevice.serializer()), list.value)).apply() }
     @Synchronized fun add(d: LinkDevice) { load(); list.value = list.value + d; save() }
@@ -73,7 +80,8 @@ object LinkDevices {
 object LinkServer {
     const val PORT = 8775
     @Volatile private var server: ServerSocket? = null
-    private val pool = Executors.newFixedThreadPool(6)
+    /** Phones open spare connections and say nothing on them, so there's room for a full party's worth, and a silent one is soon let go. */
+    private val pool = ThreadPoolExecutor(0, 96, 20, TimeUnit.SECONDS, SynchronousQueue<Runnable>(), ThreadFactory { r -> Thread(r, "music-phone").apply { isDaemon = true } })
     private val main = Handler(Looper.getMainLooper())
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     val lastSeen = MutableStateFlow(0L)
@@ -108,22 +116,26 @@ object LinkServer {
         val s = runCatching { ServerSocket(PORT) }.getOrElse { runCatching { ServerSocket(0) }.getOrNull() } ?: return
         server = s
         Thread({
-            while (!s.isClosed) { val sock = runCatching { s.accept() }.getOrNull() ?: break; pool.execute { runCatching { handle(c.applicationContext, sock) }; runCatching { sock.close() } } }
+            while (!s.isClosed) { val sock = runCatching { s.accept() }.getOrNull() ?: break
+                // One that slipped in as the page was being switched off: off means nobody is answered.
+                if (server !== s) { runCatching { sock.close() }; break }
+                runCatching { pool.execute { runCatching { handle(c.applicationContext, sock) }; runCatching { sock.close() } } }.onFailure { runCatching { sock.close() } } }
         }, "music-link").apply { isDaemon = true }.start()
     }
 
     @Synchronized fun stop() {
-        runCatching { server?.close() }; server = null
+        val s = server; server = null; runCatching { s?.close() }
     }
 
     // ------------------------------------------------------------------ HTTP
     private class Req(val method: String, val path: String, val query: Map<String, String>, val headers: Map<String, String>, val body: String)
 
     private fun read(sock: Socket): Req? {
-        sock.soTimeout = 8000
+        sock.soTimeout = 2000
         val inp = BufferedInputStream(sock.getInputStream())
         fun line(): String? { val sb = StringBuilder(); while (true) { val b = inp.read(); if (b < 0) return if (sb.isEmpty()) null else sb.toString(); if (b == '\n'.code) return sb.toString().trimEnd('\r'); sb.append(b.toChar()); if (sb.length > 8192) return null } }
         val parts = (line() ?: return null).split(" "); if (parts.size < 2) return null
+        sock.soTimeout = 8000       // it's really asking for something: give a slow phone time to finish
         val headers = HashMap<String, String>()
         while (headers.size < 60) { val l = line() ?: break; if (l.isEmpty()) break; val i = l.indexOf(':'); if (i > 0) headers[l.substring(0, i).trim().lowercase()] = l.substring(i + 1).trim() }
         val len = headers["content-length"]?.toIntOrNull()?.coerceIn(0, 8_000_000) ?: 0
@@ -143,8 +155,12 @@ object LinkServer {
     private fun ok(out: OutputStream, extra: String = "", f: JsonObjectBuilder.() -> Unit = {}) = send(out, 200, "application/json; charset=utf-8", buildJsonObject { put("ok", true); f() }.toString().toByteArray(), extra)
     private fun no(out: OutputStream, code: Int, why: String) = send(out, code, "application/json; charset=utf-8", buildJsonObject { put("error", why) }.toString().toByteArray())
 
+    private fun keep(k: String, v: String, sec: Long) = "Set-Cookie: $k=$v; Path=/; HttpOnly; SameSite=Strict; Max-Age=$sec\r\n"
     private fun cookie(r: Req, k: String) = r.headers["cookie"]?.split(';')?.map { it.trim() }?.firstOrNull { it.startsWith("$k=") }?.substringAfter('=') ?: ""
-    private fun phone(r: Req): LinkDevice? { val h = hash(cookie(r, "mt").ifEmpty { return null }); return LinkDevices.list.value.firstOrNull { MessageDigest.isEqual(it.keyHash.toByteArray(), h.toByteArray()) } }
+    private fun phone(r: Req): LinkDevice? { val h = hash(cookie(r, "mt").ifEmpty { return null }); val d = LinkDevices.list.value.firstOrNull { MessageDigest.isEqual(it.keyHash.toByteArray(), h.toByteArray()) } ?: return null
+        if (LinkDevices.expired(d)) { LinkDevices.remove(d.id); return null }
+        LinkDevices.seen(d); return d
+    }
 
     /** Why this phone can't act on what's on the TV right now (null = it can). */
     private fun blocked(d: LinkDevice): String? {
@@ -189,7 +205,7 @@ object LinkServer {
             r.path.startsWith("/g/") -> guest(r, out, ::str)
             r.path == "/" -> {
                 if (!Core.settings.value.linkEnabled) return html(out, 403, LinkPage.off(tvName()))
-                if (phone(r) != null) return html(out, 200, LinkPage.page(tvName(), host = true))
+                if (phone(r) != null) return html(out, 200, LinkPage.page(tvName(), host = true), keep("mt", cookie(r, "mt"), LinkDevices.KEEP_MS / 1000))
                 val code = r.query["p"] ?: ""
                 if (code.isEmpty() || !usePair(code)) return html(out, 401, LinkPage.locked(tvName()))
                 val key = Party.token(18); val ua = r.headers["user-agent"] ?: ""
@@ -197,7 +213,7 @@ object LinkServer {
                 LinkDevices.add(LinkDevice(Party.token(6), hash(key), name, Core.profiles.current.id, System.currentTimeMillis()))
                 onMain { Overlays.toast("$name linked to ${Core.profiles.current.name}") }
                 lastSeen.value = System.currentTimeMillis()
-                html(out, 200, LinkPage.page(tvName(), host = true), "Set-Cookie: mt=$key; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000\r\n")
+                html(out, 200, LinkPage.page(tvName(), host = true), keep("mt", key, LinkDevices.KEEP_MS / 1000))
             }
             r.path == "/art" -> {
                 // Covers come through the TV, so a phone never contacts an image server itself.
@@ -222,8 +238,9 @@ object LinkServer {
 
     // ------------------------------------------------------------------ party guests
     private fun guest(r: Req, out: OutputStream, str: (String) -> String) {
-        if (r.path == "/g/add" || r.path == "/g/vote") onMain { Idle.wake() }
         val g = Party.who(cookie(r, "mg")) ?: return no(out, 401, "The party's over, or the code has changed. Scan the one on the TV again.")
+        // Only somebody who's been let in can light the screen up.
+        if (r.path == "/g/add" || r.path == "/g/vote") onMain { Idle.wake() }
         when (r.path) {
             "/g/state" -> ok(out) { put("name", g.name); state(g.id) }
             "/g/name" -> { g.name = str("name").trim().take(20).ifBlank { g.name }; ok(out) { put("name", g.name) } }
@@ -235,10 +252,12 @@ object LinkServer {
             "/g/add" -> {
                 if (Party.locked.value) return no(out, 403, "The host has closed the queue")
                 val t = song(str("id")) ?: return no(out, 404, "Search for it again")
-                val waiting = Playback.now.value.upcoming.count { it.guest == g.id }; val max = Core.settings.value.guestLimit
-                if (max > 0 && waiting >= max) return no(out, 403, "You have $waiting songs waiting. Add more once one has played.")
-                onMain { Playback.guestAdd(t, g.id, g.name); Overlays.toast("${g.name} added ${t.title}") }
-                ok(out)
+                // Counted and added in one go on the TV's own thread, so quick taps can't slip past the limit.
+                val waiting = onMainWait {
+                    val n = Playback.now.value.upcoming.count { it.guest == g.id }; val max = Core.settings.value.guestLimit
+                    if (max > 0 && n >= max) n else { Playback.guestAdd(t, g.id, g.name); Overlays.toast("${g.name} added ${t.title}"); -1 }
+                } ?: return no(out, 503, "The TV is busy. Try again")
+                if (waiting >= 0) no(out, 403, "You have $waiting songs waiting. Add more once one has played.") else ok(out)
             }
             "/g/vote" -> { val uid = str("uid").toLongOrNull() ?: return no(out, 404, "That song has gone"); val on = str("on") != "false"; onMain { Playback.guestVote(uid, g.id, on) }; ok(out) }
             else -> no(out, 404, "Not found")
@@ -249,9 +268,10 @@ object LinkServer {
     private fun host(c: Context, d: LinkDevice, r: Req, out: OutputStream, str: (String) -> String) {
         if (r.path == "/api/state") { val b = blocked(d); return ok(out) { put("profile", Core.profiles.list.value.firstOrNull { it.id == d.profileId }?.name ?: ""); put("version", BuildConfig.VERSION_NAME); if (b != null) put("blocked", b); state(null) } }
         if (r.path == "/api/forget") { LinkDevices.remove(d.id); onMain { Overlays.toast("${d.name} disconnected") }; return ok(out, "Set-Cookie: mt=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0\r\n") }
-        if (r.path == "/api/key") { key(c, str("key")); return ok(out) }
+        // Every button too: this phone belongs to one profile, and does nothing while another is in use or it's locked.
         blocked(d)?.let { return no(out, 409, it) }
         when (r.path) {
+            "/api/key" -> { key(c, str("key")); ok(out) }
             "/api/search" -> { val l = find(str("q").trim().take(80), if (str("kind") == "videos") Find.VIDEOS else Find.SONGS); ok(out) { songs(l) } }
             "/api/play", "/api/queue", "/api/next" -> {
                 val t = song(str("id")) ?: Ids.videoId(str("url"))?.let { id -> runCatching { Core.finder.track(id) }.getOrNull() } ?: return no(out, 404, "That isn't a song link")
@@ -270,14 +290,15 @@ object LinkServer {
             }
             "/api/backup" -> {
                 if (Core.kids != null) return no(out, 403, "Not available in a Kids profile")
-                if (!ask("Save a backup to ${d.name}?", "Every profile's songs, playlists and artists, and your settings. Never history or PINs.")) return no(out, 403, "Not allowed on the TV")
+                if (ask("Save a backup to ${d.name}?", "Every profile's songs, playlists and artists, and your settings. Never history or PINs.") == 0) return no(out, 403, "Not allowed on the TV")
                 send(out, 200, "application/json; charset=utf-8", Backup.make().toByteArray(), "Content-Disposition: attachment; filename=\"${Backup.name()}\"\r\n")
             }
             "/api/restore" -> {
                 if (Core.kids != null) return no(out, 403, "Not available in a Kids profile")
                 val b = runCatching { Backup.read(r.body) }.getOrElse { return no(out, 404, it.message ?: "That file isn't a Music TV backup.") }
-                if (!ask("Restore from ${d.name}?", Backup.summary(b) + "\nEverything is added to what's here; nothing is removed.")) return no(out, 403, "Not allowed on the TV")
-                val msg = Backup.restore(b); onMain { Overlays.toast(msg) }; ok(out) { put("message", msg) }
+                val yes = ask("Restore from ${d.name}?", Backup.summary(b) + "\nEverything is added to what's here; nothing is removed.", more = "Allow, with its settings too".takeIf { b.settings != null })
+                if (yes == 0) return no(out, 403, "Not allowed on the TV")
+                val kid = Core.kids != null; val msg = Backup.restore(b, settings = yes == 2); onMain { uk.jj.musictv.ui.afterRestore(kid); Overlays.toast(msg) }; ok(out) { put("message", msg) }
             }
             else -> no(out, 404, "Not found")
         }
@@ -286,17 +307,19 @@ object LinkServer {
     /** Tests only: answers the TV's question without a screen. */
     @androidx.annotation.VisibleForTesting @Volatile var testAnswer: Boolean? = null
 
-    /** Asks on the TV and waits up to 30 seconds (no answer = no). */
-    private fun ask(title: String, sub: String): Boolean {
-        testAnswer?.let { return it }
-        val latch = CountDownLatch(1); var yes = false
-        onMain { Idle.wake(); Overlays.show(PanelSpec(title, listOf(PanelItem("Allow") { yes = true; latch.countDown() }, PanelItem("Don't allow") { latch.countDown() }), subtitle = sub)) }
+    /** Asks on the TV and waits up to 30 seconds. 0 is no (or no answer), 1 yes, 2 the bigger yes named by [more]. */
+    private fun ask(title: String, sub: String, more: String? = null): Int {
+        testAnswer?.let { return if (it) 1 else 0 }
+        val latch = CountDownLatch(1); var yes = 0
+        onMain { Idle.wake(); Overlays.show(PanelSpec(title, listOfNotNull(PanelItem("Allow") { yes = 1; latch.countDown() }, more?.let { PanelItem(it) { yes = 2; latch.countDown() } }, PanelItem("Don't allow") { latch.countDown() }), subtitle = sub)) }
         latch.await(30, TimeUnit.SECONDS)
-        if (!yes) onMain { Overlays.close() }
+        if (yes == 0) onMain { Overlays.close() }
         return yes
     }
 
     private fun onMain(f: () -> Unit) = main.post { runCatching(f) }
+    /** The same, but waits for the answer. Null when the TV didn't get to it in time. */
+    private fun <T : Any> onMainWait(f: () -> T): T? { val latch = CountDownLatch(1); var r: T? = null; main.post { r = runCatching(f).getOrNull(); latch.countDown() }; latch.await(4, TimeUnit.SECONDS); return r }
 
     /** Buttons on the phone become real key presses inside Music TV. */
     private fun key(c: Context, k: String) {

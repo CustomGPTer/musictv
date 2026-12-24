@@ -93,12 +93,14 @@ fun MusicRoot(activity: Activity) {
     // A PIN-locked profile is never just left open: on a fresh start it asks first.
     fun afterOpening() = if ((s.askWho && profiles.size > 1) || Core.profiles.current.locked) Phase.WHO else Phase.MAIN
     var phase by rememberSaveable { mutableStateOf(if (s.openingAnimation) Phase.OPENING else afterOpening()) }
-    LaunchedEffect(Unit) { if (phase == Phase.OPENING && s.openingSound) Sting.play(ctx) }
+    // Never over music: Music TV's own may still be playing from before it was closed, or another app's.
+    LaunchedEffect(Unit) { if (phase == Phase.OPENING && s.openingSound && !Playback.active.value && ctx.getSystemService(android.media.AudioManager::class.java)?.isMusicActive != true) Sting.play(ctx) }
     // Unlocked once someone is in; anything that arrived before (a launcher row, a phone) runs then.
     LaunchedEffect(phase) { if (phase == Phase.MAIN) Core.unlock() }
     // Locked again when the app went to the background with a PIN profile in use.
     val unlocked by Core.session.collectAsState()
     LaunchedEffect(unlocked) { if (!unlocked && phase == Phase.MAIN) phase = Phase.WHO }
+    val kid = profiles.firstOrNull { it.id == active }?.kids == true
     LaunchedEffect(Unit) {
         uk.jj.musictv.core.SelfUpdate.justUpdatedFrom(ctx)?.let { kotlinx.coroutines.delay(3000); Overlays.toast("Music TV is updated to ${uk.jj.musictv.BuildConfig.VERSION_NAME}") }
     }
@@ -110,7 +112,7 @@ fun MusicRoot(activity: Activity) {
                 when (ph) {
                     Phase.OPENING -> OpeningScreen(light) { phase = afterOpening() }
                     Phase.WHO -> WhoIsListening(fresh = true) { phase = Phase.MAIN }
-                    Phase.MAIN -> key(active) { Shell(activity, onSwitchProfile = { phase = Phase.WHO }) }
+                    Phase.MAIN -> key(active, kid) { Shell(activity, onSwitchProfile = { phase = Phase.WHO }) }
                 }
             }
             OverlayHost()
@@ -350,16 +352,42 @@ fun RouteScreen(r: Route) {
 
 /** Everything one listener leaves behind when the TV changes hands: playback, screens, cached rows. */
 fun leaveProfile() {
-    Playback.keep(now = true); Playback.stop(); uk.jj.musictv.core.Party.stop(); Nav.stack.clear(); Nav.tab = Tab.HOME; Feed.reset()
+    Overlays.clear(); Playback.keep(now = true); Playback.stop(); uk.jj.musictv.core.Party.stop(); Nav.stack.clear(); Nav.tab = Tab.HOME; Feed.reset()
     Core.scope.launch { kotlinx.coroutines.delay(500); runCatching { uk.jj.musictv.core.HomeRow.publish(Core.app) } }
 }
+
+/** After a backup is put back: fresh rows, and a clean start when the profile in use has turned out to be a child's. */
+fun afterRestore(wasKid: Boolean) { if (!wasKid && Core.kids != null) { leaveProfile(); Core.switchProfile(Core.profiles.current.id) } else Feed.reset() }
 
 /** Runs [then] straight away, or after the grown-up PIN when one is set. */
 fun guardParent(then: () -> Unit) {
     val h = Core.settings.value.parentPinHash
     if (h.isBlank()) { then(); return }
-    Overlays.askPin("Grown-up PIN", "Enter the parental PIN to continue") { pin -> (Pin.hash(pin) == h).also { if (it) then() } }
+    val forgot = Forgot(Core.settings.value.parentCodeHash) { Core.settings.update { it.copy(parentPinHash = "", parentCodeHash = "") }; Overlays.toast("Grown-up PIN removed. Set a new one in Settings"); then() }
+    Overlays.askPin("Grown-up PIN", "Enter the parental PIN to continue", forgot) { pin -> (Pin.hash(pin) == h).also { if (it) then() } }
 }
+
+/** Forgetting a profile's own PIN: the code takes the lock off, and [then] carries on. */
+fun forgotPin(p: uk.jj.musictv.data.Profile, then: () -> Unit) = Forgot(p.pinCodeHash) { Core.profiles.update(p.id) { it.copy(pinHash = "", pinCodeHash = "") }; Overlays.toast("${p.name}'s PIN removed. Set a new one in Profiles"); then() }
+
+/**
+ * A new PIN, typed twice so a slip can't lock anybody out, then a code to write down in case it's forgotten.
+ * [save] gets the PIN's hash and the code's hash; neither the PIN nor the code itself is kept.
+ */
+fun newPin(title: String, save: (String, String) -> Unit) {
+    Overlays.askPin(title, "Choose four numbers") { a ->
+        Overlays.askPin("Type it again", "To make sure it's the one you meant") { b ->
+            if (a == b) { val code = Pin.code(); save(Pin.hash(a), Pin.codeHash(code)); showCode(code) }
+            else { newPin(title, save); Overlays.toast("Those weren't the same. Start again") }
+            true
+        }
+        true
+    }
+}
+
+/** The one time a recovery code is shown. */
+fun showCode(code: String) = Overlays.show(PanelSpec(code.take(4) + " " + code.drop(4), listOf(PanelItem("I've written it down") { Overlays.toast("Keep it somewhere safe") }),
+    subtitle = "Write these numbers down and keep them away from the children. If the PIN is ever forgotten, choose Forgot on the PIN screen and type them. They're only shown now."))
 
 /** Switches profile, asking for that profile's PIN first when it has one. */
 fun switchTo(id: String, fresh: Boolean = false, after: () -> Unit = {}) {
@@ -368,15 +396,15 @@ fun switchTo(id: String, fresh: Boolean = false, after: () -> Unit = {}) {
     fun go() { leaveProfile(); Core.switchProfile(id); after() }
     when {
         // The same profile again: no PIN while in use, but a fresh start of a locked profile asks.
-        p.id == current.id -> if (fresh && p.locked) askProfilePin(p.name, p.pinHash) { after() } else after()
+        p.id == current.id -> if (fresh && p.locked) askProfilePin(p) { after() } else after()
         // Leaving a Kids profile always needs the grown-up PIN.
-        current.kids && Core.settings.value.parentPinHash.isNotBlank() -> guardParent { if (p.locked) askProfilePin(p.name, p.pinHash) { go() } else go() }
-        p.locked -> askProfilePin(p.name, p.pinHash) { go() }
+        current.kids && Core.settings.value.parentPinHash.isNotBlank() -> guardParent { if (p.locked) askProfilePin(p) { go() } else go() }
+        p.locked -> askProfilePin(p) { go() }
         else -> go()
     }
 }
 
-private fun askProfilePin(name: String, hash: String, then: () -> Unit) {
-    Overlays.askPin("$name's PIN", "") { pin -> (Pin.hash(pin) == hash).also { if (it) then() } }
+private fun askProfilePin(p: uk.jj.musictv.data.Profile, then: () -> Unit) {
+    Overlays.askPin("${p.name}'s PIN", "", forgotPin(p, then)) { pin -> (Pin.hash(pin) == p.pinHash).also { if (it) then() } }
 }
 

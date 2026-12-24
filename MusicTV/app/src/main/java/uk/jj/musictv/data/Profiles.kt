@@ -28,6 +28,8 @@ data class Profile(
     val icon: Int = 0,
     val kids: Boolean = false,
     val pinHash: String = "",
+    /** Hash of the code shown once when the PIN was made, for when it's forgotten. */
+    val pinCodeHash: String = "",
     /** Kids: approved artists, songs and playlists (each playlist is a copy, so it can't change by itself). */
     val okArtists: List<Artist> = emptyList(),
     val okSongs: List<Track> = emptyList(),
@@ -36,13 +38,28 @@ data class Profile(
 ) {
     val locked get() = pinHash.isNotBlank()
 
-    /** Whether a Kids profile may play this song. Songs marked explicit never pass on an artist's approval alone. */
-    fun approves(t: Track): Boolean = !kids || okSongs.any { it.id == t.id } || okLists.any { l -> l.tracks.any { it.id == t.id } } ||
-        (!t.explicit && !t.isLocal && okArtists.any { a -> (a.id.isNotBlank() && a.id == t.artistId) || Names.sameArtist(a.name, t.artist) })
+    /**
+     * Whether a Kids profile may play this song. One marked explicit only ever passes on its own, never because its artist
+     * or a playlist it's in was allowed. An artist is known by their own page, not by name: anyone can put a name in a title.
+     */
+    fun approves(t: Track): Boolean {
+        if (!kids || okSongs.any { it.id == t.id }) return true
+        if (rude(t)) return false
+        return okLists.any { l -> l.tracks.any { it.id == t.id && !rude(it) } } || (!t.isLocal && t.artistId.isNotBlank() && okArtists.any { it.id == t.artistId })
+    }
 }
+
+private fun rude(t: Track) = t.explicit || Names.saysExplicit(t.title)
+
+/** How many of [tracks] stay hidden from [p] even once the whole list is allowed. */
+fun leftOut(p: Profile, tracks: List<Track>): Int = tracks.count { t -> rude(t) && p.okSongs.none { it.id == t.id } }
 
 object Pin {
     fun hash(pin: String, salt: String = "musictv") = sha256Hex("$salt:$pin")
+
+    /** Eight numbers to write down, for the day the PIN is forgotten. */
+    fun code(): String = java.security.SecureRandom().let { r -> (1..8).joinToString("") { "${r.nextInt(10)}" } }
+    fun codeHash(code: String) = hash(code.filter { it.isDigit() }, "musictv-code")
 }
 
 class Profiles(private val context: Context) {
@@ -100,5 +117,5 @@ class Profiles(private val context: Context) {
     fun allowSong(pid: String, t: Track) = update(pid) { p -> if (p.okSongs.any { it.id == t.id }) p else p.copy(okSongs = p.okSongs + t) }
     fun allowList(pid: String, l: Playlist) = update(pid) { p -> p.copy(okLists = p.okLists.filterNot { it.id == l.id } + l) }
 
-    fun exportJson(): String = json.encodeToString(ListSerializer(Profile.serializer()), _list.value.map { it.copy(pinHash = "") })
+    fun exportJson(): String = json.encodeToString(ListSerializer(Profile.serializer()), _list.value.map { it.copy(pinHash = "", pinCodeHash = "") })
 }

@@ -209,7 +209,7 @@ fun SongLine(t: Track, n: Int, onClick: () -> Unit, modifier: Modifier = Modifie
                 Text(t.title, style = MaterialTheme.typography.titleMedium, color = if (playing) pal.accent else pal.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(listOf(t.artist, note).filter { it.isNotBlank() }.joinToString("  ·  "), style = MaterialTheme.typography.bodySmall, color = pal.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (gone) Badge("TAKEN DOWN", Modifier.padding(end = 10.dp), bg = pal.warn, fg = Color(0xFF240616))
+            if (gone) Badge("TAKEN DOWN", Modifier.padding(end = 10.dp), bg = pal.warn, fg = if (pal.isDark) Color(0xFF240616) else Color.White)
             if (saved) Icon(Icons.Rounded.Favorite, "Saved", tint = pal.accent, modifier = Modifier.size(15.dp))
             Text(Fmt.duration(t.durationSec), style = MaterialTheme.typography.bodyMedium, color = pal.muted, textAlign = TextAlign.End, modifier = Modifier.width(48.dp))
         }
@@ -278,9 +278,11 @@ fun pickPlaylist(tracks: List<Track>) {
     Overlays.show(panel())
 }
 
-private fun kidRows(name: String, has: (Profile) -> Boolean, set: (Profile, Boolean) -> Unit): List<PanelItem> = Core.profiles.list.value.filter { it.kids }.map { k ->
-    val ok = has(k)
-    PanelItem(if (ok) "Take $name off ${k.name}'s list" else "Allow $name for ${k.name}", if (ok) "" else "Songs marked explicit stay hidden", icon = Icons.Rounded.ChildCare) { guardParent { set(k, !ok); Overlays.toast(if (ok) "Taken off ${k.name}'s list" else "${k.name} can play $name") } }
+private fun kidRows(name: String, has: (Profile) -> Boolean, tracks: List<Track> = emptyList(), set: (Profile, Boolean) -> Unit): List<PanelItem> = Core.profiles.list.value.filter { it.kids }.map { k ->
+    val ok = has(k); val out = uk.jj.musictv.data.leftOut(k, tracks)
+    PanelItem(if (ok) "Take $name off ${k.name}'s list" else "Allow $name for ${k.name}", when { ok -> ""; out > 0 -> "${Fmt.songs(out)} marked explicit will stay hidden"; else -> "Songs marked explicit stay hidden" }, icon = Icons.Rounded.ChildCare) {
+        guardParent { set(k, !ok); Overlays.toast(if (ok) "Taken off ${k.name}'s list" else if (out > 0) "${k.name} can play $name, but not ${Fmt.songs(out)} marked explicit" else "${k.name} can play $name") }
+    }
 }
 
 fun artistOptions(a: Artist) {
@@ -290,7 +292,7 @@ fun artistOptions(a: Artist) {
         PanelItem("Play their songs", icon = Icons.Rounded.PlayArrow) { fetchAndPlay(a.name) { Core.visible(Core.finder.artist(a.id, a.name).songs) } },
         PanelItem("Watch their videos", icon = Icons.Rounded.Tv) { tuneIn(Station("artist:" + a.id, a.name, "Videos by ${a.name}", abs(a.name.hashCode()) % 360, artists = listOf(a), own = true)) },
         PanelItem(if (follows) "Stop following" else "Follow", if (follows) "" else "New albums and singles show on Home", icon = if (follows) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder) { Overlays.toast(if (lib.toggleFollow(a)) "Following ${a.name}" else "Stopped following ${a.name}") },
-    ) + kidRows(a.name, { k -> k.okArtists.any { it.id == a.id } }, { k, on -> if (on) Core.profiles.allowArtist(k.id, a) else Core.profiles.update(k.id) { p -> p.copy(okArtists = p.okArtists.filterNot { it.id == a.id }) } }) +
+    ) + kidRows(a.name, { k -> k.okArtists.any { it.id == a.id } }, set = { k, on -> if (on) Core.profiles.allowArtist(k.id, a) else Core.profiles.update(k.id) { p -> p.copy(okArtists = p.okArtists.filterNot { it.id == a.id }) } }) +
         PanelItem("Block ${a.name}", "Never play them", icon = Icons.Rounded.Block, danger = true) { lib.block(a.id, a.name); if (follows) lib.toggleFollow(a); Feed.refilter(); Overlays.toast("${a.name} is blocked. Undo it in Settings, Privacy.") }))
 }
 
@@ -311,7 +313,7 @@ fun playlistOptions(p: Playlist) {
         add(PanelItem("Shuffle", icon = Icons.Rounded.Shuffle) { start(p.tracks, p.name, shuffle = true) })
         if (Core.kids == null) {
             add(PanelItem("Rename", icon = Icons.Rounded.Edit) { Overlays.ask("Rename playlist", p.name) { lib.rename(p.id, it) } })
-            addAll(kidRows(p.name, { k -> k.okLists.any { it.id == p.id } }, { k, on -> if (on) Core.profiles.allowList(k.id, p) else Core.profiles.update(k.id) { x -> x.copy(okLists = x.okLists.filterNot { it.id == p.id }) } }))
+            addAll(kidRows(p.name, { k -> k.okLists.any { it.id == p.id } }, p.tracks, { k, on -> if (on) Core.profiles.allowList(k.id, p) else Core.profiles.update(k.id) { x -> x.copy(okLists = x.okLists.filterNot { it.id == p.id }) } }))
         }
         add(PanelItem("Delete playlist", icon = Icons.Rounded.Delete, danger = true, keepOpen = true) {
             Overlays.show(PanelSpec("Delete ${p.name}?", listOf(PanelItem("Delete", "Only the list goes. Saved songs stay.", danger = true) { lib.deletePlaylist(p.id); if ((Nav.top as? Route.LocalList)?.id == p.id) Nav.back(); Overlays.toast("Playlist deleted") }, PanelItem("Keep it") {}), focusIndex = 1))

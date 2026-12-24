@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        uk.jj.musictv.ui.SearchState.afterVoice()
         // Back from "Install unknown apps": carry on with the update if it's now allowed.
         if (UpdateFlow.waitingForPermission && SelfUpdate.allowed(this)) { UpdateFlow.waitingForPermission = false; UpdateFlow.start(this) }
     }
@@ -79,8 +80,10 @@ class MainActivity : ComponentActivity() {
         if (event.action == KeyEvent.ACTION_DOWN && wokeWith == event.keyCode) return true
         // Volume and play keys work without waking the screen.
         val quiet = event.keyCode in setOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE)
-        if (quiet) return super.dispatchKeyEvent(event)
-        if (media(event)) return true
+        // They're still somebody there, so the screen and "Still listening?" count them.
+        if (quiet) { Idle.touch(); return super.dispatchKeyEvent(event) }
+        // While the question is up, any button only answers it: Play mustn't pause the music it's asking about.
+        if (!Idle.asking && media(event)) { Idle.touch(); return true }
         if (Idle.wake()) { if (event.action == KeyEvent.ACTION_DOWN) wokeWith = event.keyCode; return true }
         return super.dispatchKeyEvent(event)
     }

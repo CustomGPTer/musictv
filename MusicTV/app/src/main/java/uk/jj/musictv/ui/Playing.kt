@@ -130,6 +130,7 @@ import uk.jj.musictv.player.Playback
 import uk.jj.musictv.player.Repeat
 import uk.jj.musictv.ui.theme.LocalLightMotion
 import uk.jj.musictv.ui.theme.LocalPalette
+import uk.jj.musictv.ui.theme.sized
 import uk.jj.musictv.ui.theme.Marquee
 import kotlin.math.cos
 import kotlin.math.sin
@@ -270,15 +271,15 @@ private fun CoverLook(now: Now, tones: Tones) {
         Column(Modifier.weight(1f)) {
             if (now.from.isNotBlank() && now.from != t.title) Text(now.from, style = MaterialTheme.typography.labelLarge, color = tones.a, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(8.dp))
-            Text(t.title, fontFamily = Marquee, fontWeight = FontWeight.ExtraBold, fontSize = if (t.title.length > 26) 22.sp else 29.sp, lineHeight = if (t.title.length > 26) 28.sp else 36.sp, color = Ink, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text(t.title, fontFamily = Marquee, fontWeight = FontWeight.ExtraBold, fontSize = if (t.title.length > 26) sized(22f) else sized(29f), lineHeight = if (t.title.length > 26) sized(28f) else sized(36f), color = Ink, maxLines = 3, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(8.dp))
-            Text(t.artist, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = Ink.copy(alpha = 0.85f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (t.album.isNotBlank() && t.album != t.title) Text(t.album, fontSize = 14.sp, color = Ink.copy(alpha = 0.62f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
-            now.item?.by?.takeIf { it.isNotBlank() }?.let { Text("Added by $it", fontSize = 14.sp, color = tones.b, modifier = Modifier.padding(top = 6.dp)) }
+            Text(t.artist, fontSize = sized(19f), fontWeight = FontWeight.SemiBold, color = Ink.copy(alpha = 0.85f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (t.album.isNotBlank() && t.album != t.title) Text(t.album, fontSize = sized(14f), color = Ink.copy(alpha = 0.62f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
+            now.item?.by?.takeIf { it.isNotBlank() }?.let { Text("Added by $it", fontSize = sized(14f), color = tones.b, modifier = Modifier.padding(top = 6.dp)) }
             Spacer(Modifier.height(26.dp))
             val l = now.lyrics
             if (l != null && l.synced.isNotEmpty()) ThreeLines(t, now, tones)
-            else now.upcoming.firstOrNull()?.let { Text("Next: ${it.track.title}, ${it.track.artist}", fontSize = 14.sp, color = Ink.copy(alpha = 0.62f), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            else now.upcoming.firstOrNull()?.let { Text("Next: ${it.track.title}, ${it.track.artist}", fontSize = sized(14f), color = Ink.copy(alpha = 0.62f), maxLines = 1, overflow = TextOverflow.Ellipsis) }
         }
     }
 }
@@ -315,10 +316,10 @@ private fun LyricsLook(now: Now, tones: Tones) {
     val t = now.track ?: return; val l = now.lyrics; val s by Core.settings.flow.collectAsState()
     Row(Modifier.fillMaxSize().padding(start = 56.dp, end = 40.dp)) {
         Column(Modifier.width(210.dp).fillMaxHeight(), verticalArrangement = Arrangement.Center) {
-            Cover(t, 168.dp); Spacer(Modifier.height(18.dp))
-            Text(t.title, fontSize = 18.sp, lineHeight = 23.sp, fontWeight = FontWeight.ExtraBold, color = Ink, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            Text(t.artist, fontSize = 14.sp, color = Ink.copy(alpha = 0.7f), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
-            if (l != null && l.synced.isEmpty()) Text("These lyrics have no timing, so they move with the song.", fontSize = 12.sp, lineHeight = 16.sp, color = Ink.copy(alpha = 0.55f), modifier = Modifier.padding(top = 12.dp))
+            Cover(t, (168 / uk.jj.musictv.ui.theme.LocalComfort.current.text).dp); Spacer(Modifier.height(18.dp))
+            Text(t.title, fontSize = sized(18f), lineHeight = sized(23f), fontWeight = FontWeight.ExtraBold, color = Ink, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text(t.artist, fontSize = sized(14f), color = Ink.copy(alpha = 0.7f), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))
+            if (l != null && l.synced.isEmpty()) Text("These lyrics have no timing, so they move with the song.", fontSize = sized(12f), lineHeight = sized(16f), color = Ink.copy(alpha = 0.55f), modifier = Modifier.padding(top = 12.dp))
         }
         Spacer(Modifier.width(40.dp))
         // The words fade out at the top and bottom instead of being cut.
@@ -328,8 +329,8 @@ private fun LyricsLook(now: Now, tones: Tones) {
         }) {
             when {
                 l == null || l.isEmpty -> Column(Modifier.align(Alignment.CenterStart)) {
-                    if (now.lyricsBusy) Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(22.dp), color = tones.a, strokeWidth = 2.5.dp); Spacer(Modifier.width(14.dp)); Text("Finding the words…", fontSize = 20.sp, color = Ink.copy(alpha = 0.8f)) }
-                    else { Text("No lyrics for this one", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Ink); Text("Press Up for another view.", fontSize = 15.sp, color = Ink.copy(alpha = 0.65f), modifier = Modifier.padding(top = 6.dp)) }
+                    if (now.lyricsBusy) Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(22.dp), color = tones.a, strokeWidth = 2.5.dp); Spacer(Modifier.width(14.dp)); Text("Finding the words…", fontSize = sized(20f), color = Ink.copy(alpha = 0.8f)) }
+                    else { Text("No lyrics for this one", fontSize = sized(26f), fontWeight = FontWeight.Bold, color = Ink); Text("Press Up for another view.", fontSize = sized(15f), color = Ink.copy(alpha = 0.65f), modifier = Modifier.padding(top = 6.dp)) }
                 }
                 l.synced.isNotEmpty() -> {
                     val i = lineNow(t, now); val st = rememberLazyListState(); val d = LocalDensity.current
@@ -371,7 +372,7 @@ private fun VisualLook(now: Now, tones: Tones, kind: Visual, drift: Offset) {
         if (pick == Visual.RING) Box(Modifier.align(Alignment.Center).size(196.dp).clip(CircleShape)) { Img(t.art(480), Modifier.fillMaxSize(), fallback = t.still) }
         Row(Modifier.align(Alignment.BottomStart).padding(start = 48.dp, bottom = 34.dp).graphicsLayer { translationX = drift.x; translationY = drift.y }, verticalAlignment = Alignment.CenterVertically) {
             if (pick != Visual.RING) { Cover(t, 64.dp); Spacer(Modifier.width(16.dp)) }
-            Column(Modifier.widthIn(max = 520.dp)) { Text(t.title, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(t.artist, fontSize = 15.sp, color = Ink.copy(alpha = 0.75f), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            Column(Modifier.widthIn(max = 520.dp)) { Text(t.title, fontSize = sized(20f), fontWeight = FontWeight.ExtraBold, color = Ink, maxLines = 1, overflow = TextOverflow.Ellipsis); Text(t.artist, fontSize = sized(15f), color = Ink.copy(alpha = 0.75f), maxLines = 1, overflow = TextOverflow.Ellipsis) }
         }
     }
 }
@@ -386,10 +387,10 @@ private fun BoxScope.VideoCaption(t: Track, now: Now) {
         Row(Modifier.height(androidx.compose.foundation.layout.IntrinsicSize.Min)) {
             Box(Modifier.width(7.dp).fillMaxHeight().background(Brush.verticalGradient(listOf(Color.hsv(hue % 360, 0.72f, 1f), Color.hsv((hue + 34) % 360, 0.7f, 1f)))))
             Column(Modifier.background(Color(0xD9120914)).padding(horizontal = 18.dp, vertical = 12.dp).widthIn(max = 480.dp)) {
-                Text(t.title, fontFamily = Marquee, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, lineHeight = 23.sp, color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(t.artist, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Color.White.copy(alpha = 0.85f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+                Text(t.title, fontFamily = Marquee, fontWeight = FontWeight.ExtraBold, fontSize = sized(18f), lineHeight = sized(23f), color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(t.artist, fontSize = sized(15f), fontWeight = FontWeight.SemiBold, color = Color.White.copy(alpha = 0.85f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
                 val by = now.item?.by.orEmpty(); val line = if (by.isNotBlank()) "Added by $by" else now.station?.name.orEmpty()
-                if (line.isNotBlank()) Text(line, fontSize = 12.sp, color = Color.hsv((hue + 34) % 360, 0.45f, 1f), modifier = Modifier.padding(top = 4.dp))
+                if (line.isNotBlank()) Text(line, fontSize = sized(12f), color = Color.hsv((hue + 34) % 360, 0.45f, 1f), modifier = Modifier.padding(top = 4.dp))
             }
         }
     }
@@ -489,7 +490,7 @@ private fun BoxScope.ErrorCard(text: String, channel: Boolean) {
     Column(Modifier.align(Alignment.Center).widthIn(max = 520.dp).clip(RoundedCornerShape(22.dp)).background(Color(0xFF1C1020)).padding(horizontal = 30.dp, vertical = 26.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Icon(Icons.Rounded.Refresh, null, tint = Color(0xFFFFB84D), modifier = Modifier.size(34.dp)); Spacer(Modifier.height(10.dp))
         Text(text, color = Ink, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
-        Text(if (channel || text == Playback.NO_NET) "Press OK to try again" else "Press OK to try again, or right for the next song", color = Ink.copy(alpha = 0.7f), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 8.dp))
+        Text(if (channel || text == Playback.NO_NET || text == Playback.NO_NET_PAUSED) "Press OK to try again" else "Press OK to try again, or right for the next song", color = Ink.copy(alpha = 0.7f), style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(top = 8.dp))
     }
 }
 

@@ -55,9 +55,9 @@ class Finder(val catalogue: Catalogue, private val np: NewPipeEngine) {
         // Some connections get a page without songs or albums: fill the gaps from search.
         if (p.songs.isEmpty()) p = p.copy(songs = runCatching { songs(name).filter { Names.sameArtist(it.artist.split(',', '&').first(), name) } }.getOrDefault(emptyList()))
         if (p.albums.isEmpty()) p = p.copy(albums = runCatching { search(name, Find.ALBUMS).items.mapNotNull { (it as? Hit.Record)?.a }.filter { Names.sameArtist(it.artist, name) } }.getOrDefault(emptyList()))
-        if (p.videos.isEmpty()) p = p.copy(videos = runCatching { songs("$name official video", Find.VIDEOS).filter { Names.sameArtist(it.artist, name) } }.getOrDefault(emptyList()))
+        if (p.videos.isEmpty()) p = p.copy(videos = ownUploads(name))
         if (p.songs.isEmpty() && p.videos.isEmpty()) throw EngineException("finder", "Nothing found for $name")
-        p.copy(videos = p.videos.map(Names::clean))
+        p.copy(videos = p.videos.map { Names.clean(it, own = it.artistId == id) })
     }
 
     fun album(a: Album): TrackList = kept("b:${a.id}", 720) { runCatching { catalogue.album(a.id) }.getOrElse { runCatching { catalogue.album(a.id) }.getOrThrow() } }
@@ -91,11 +91,32 @@ class Finder(val catalogue: Catalogue, private val np: NewPipeEngine) {
     fun suggestions(q: String): List<String> = np.suggestions(q)
     fun track(id: String): Track = Names.clean(np.track(id))
 
-    /** The best music video for a song named "artist, title". */
+    /**
+     * The best music video for a song named "artist, title". The catalogue sometimes leaves every official upload out of its
+     * answer, so the ordinary video search is asked first, and the artist's own page before settling for anybody else's copy.
+     */
     fun videoFor(artist: String, title: String): Track? = kept("v:$artist|$title", 7 * 24 * 60) {
-        val found = songs("$artist $title official video", Find.VIDEOS)
-        listOfNotNull(pickVideo(artist, title, found) ?: pickVideo(artist, title, runCatching { np.find("$artist $title official video", Find.VIDEOS).mapNotNull { (it as? Hit.Song)?.t } }.getOrDefault(emptyList())))
+        val q = "$artist $title official video"; val all = ArrayList<Track>()
+        fun best(l: List<Track>): Track? { all += l; return pickVideo(artist, title, l)?.takeIf { score(artist, title, it) >= OWN } }
+        val v = best(runCatching { np.find(q, Find.VIDEOS).mapNotNull { (it as? Hit.Song)?.t } }.getOrDefault(emptyList()))
+            ?: best(uploads(q))
+            ?: runCatching { catalogue.search("$artist $title", Find.SONGS).items.mapNotNull { (it as? Hit.Song)?.t }.firstOrNull { isOwn(it, artist) && it.artistId.isNotBlank() }?.let { ownVideo(it.artistId, artist, title) } }.getOrNull()
+            ?: pickVideo(artist, title, all.distinctBy { it.id })
+        listOfNotNull(v?.let { Names.clean(it.copy(video = true)).copy(title = title, artist = artist) })
     }.firstOrNull()
+
+    /** The video of a song from the artist's own page, so it's certainly theirs. */
+    fun ownVideo(artistId: String, artist: String, title: String): Track? =
+        pickVideo(artist, title, artist(artistId, artist).videos.filter { it.artistId == artistId })?.copy(title = title, artist = artist, video = true)
+
+    /** Names exactly as the site gives them: once tidied, a stranger's upload looks like the artist's own. */
+    private fun uploads(q: String): List<Track> {
+        fun ask() = runCatching { catalogue.search(q, Find.VIDEOS).items.mapNotNull { (it as? Hit.Song)?.t } }.getOrDefault(emptyList())
+        return ask().ifEmpty { ask() }
+    }
+    /** Videos on the artist's own channel, for when their page doesn't list any. */
+    fun ownUploads(name: String): List<Track> = (runCatching { np.find("$name official video", Find.VIDEOS).mapNotNull { (it as? Hit.Song)?.t } }.getOrDefault(emptyList()).filter { isOwn(it, name) }
+        .ifEmpty { uploads("$name official video").filter { isOwn(it, name) } }).map { Names.clean(it, own = true) }
 
     /** Another upload of a song that has gone or won't play. */
     fun replacement(t: Track): Track? {
@@ -116,22 +137,47 @@ class Finder(val catalogue: Catalogue, private val np: NewPipeEngine) {
     }
 
     companion object {
+        /** The score that says an upload is the artist's own and the song as released. */
+        internal const val OWN = 20
+
         /** The site's always-current list of hits. */
         private const val HITS = "RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"
 
         /** Leaves out podcasts, hour-long loops and ten-second clips. */
         fun playable(t: Track) = t.durationSec == 0L || t.durationSec in 60..900
 
+        private fun who(s: String) = Names.tight(s).removeSuffix("music").ifEmpty { Names.tight(s) }
+        /** On the artist's own channel, going by the uploader's name as the site gives it. */
+        fun isOwn(t: Track, artist: String): Boolean { val a = who(artist); val u = who(t.artist).let { if (it.startsWith("the$a")) it.removePrefix("the") else it }; return a.isNotEmpty() && (u == a || (a.length >= 4 && u.startsWith(a) && OWN_TAIL.matches(u.removePrefix(a)))) }
+        /** What bands and their labels add to a channel's name. */
+        private val OWN_TAIL = Regex("(the|official|channel|vevo|tv|band|music|hq|uk|us|topic|records|recordings|parlophone|warner|emi|rca|sony|universal|atlantic|island|columbia|polydor|virgin|rhino)+")
+
+        /** Not the song as its makers released it. */
+        private val ODD = Regex("(?i)karaoke|\\bcover|reaction|tribute|sped up|slowed|nightcore|instrumental|tutorial|lesson|\\b8d\\b|remix|bootleg|\\bmix\\b|\\bedit\\b|backing|drumless|no (guitar|bass|drum)|vocals only|acap+ella|choreo|zumba|dance fitness|parody|\\bamv\\b|" +
+            "\\bletra|legendad|tradu|subtitul|sub\\.? ?esp|lyric|ao vivo|\\blive\\b|festival|concert|acoustic|#?shorts\\b|\\bsolo\\b|isolated|\\baudio\\b|visuali|\\bteaser|\\btrailer|behind the scenes|making of")
+        /** Another person's version, which a channel never shows even when nothing else turns up. */
+        private val NEVER = Regex("(?i)\\b\\d{3} ?hz\\b|karaoke|\\bcover\\b|reaction|tribute|sped up|slowed|nightcore|tutorial|lesson|\\b8d\\b|parody|drumless|backing track|\\bteaser|\\btrailer|behind the scenes|making of")
+
+        /** How good an upload is for this song: the artist's own channel first (or their label's, "RATMVEVO"), then anything called official, and other versions last. */
+        internal fun score(artist: String, title: String, t: Track): Int {
+            // Words that belong to the song's own name ("Live Forever") don't count against it.
+            val rest = Regex(Regex.escape(title), RegexOption.IGNORE_CASE).replace(t.title, " ")
+            return (if (isOwn(t, artist) || t.artist.endsWith("VEVO")) OWN else 0) + (if (rest.contains("official", true)) 4 else 0) - (if (ODD.containsMatchIn(rest)) 12 else 0)
+        }
+
+        /** Whether [text] names this artist: as whole words, or run together when the name is long enough not to turn up by chance. */
+        private fun names(text: String, artist: String, tight: String) = Names.key(artist).let { it.isNotEmpty() && " ${Names.key(text)} ".contains(" ${it.removePrefix("the ")} ") } || (tight.length >= 5 && Names.tight(text).contains(tight))
+
+        /** The best upload in [list], whose names must be as the site gave them. */
         fun pickVideo(artist: String, title: String, list: List<Track>): Track? {
-            val who = Names.key(artist); val what = Names.key(title)
-            val odd = Regex("(?i)\\b(karaoke|cover|reaction|tribute|sped up|slowed|nightcore|instrumental|tutorial|lesson|8d)\\b")
-            return list.filter { t -> val k = Names.key(t.title); (k.contains(what) || what.contains(k) && k.length > 3) && !odd.containsMatchIn(t.title) && t.durationSec in 90..720 && (Names.key(t.artist).contains(who.substringBefore(" ").ifBlank { who }) || k.contains(who)) }
-                .maxByOrNull { t -> var s = 0
-                    if (Regex("(?i)official").containsMatchIn(t.title)) s += 4
-                    if (Regex("(?i)lyric|audio|visuali").containsMatchIn(t.title)) s -= 3
-                    if (Regex("(?i)\\blive\\b|concert|acoustic").containsMatchIn(t.title)) s -= 3
-                    if (Names.key(Names.artist(t.artist)) == who) s += 5
-                    s }?.let { Names.clean(it.copy(video = true)).copy(title = title, artist = artist) }
+            val a = who(artist); val what = Names.key(title).ifEmpty { title.lowercase().trim() }
+            fun fits(t: Track): Boolean {
+                val k = Names.key(t.title).ifEmpty { t.title.lowercase() }; val rest = Regex(Regex.escape(title), RegexOption.IGNORE_CASE).replace(t.title, " ")
+                if ((t.durationSec != 0L && t.durationSec !in 90..720) || NEVER.containsMatchIn(rest)) return false
+                if (!k.replace(" ", "").contains(what.replace(" ", "")) && !(what.startsWith("$k ") && k.length > 3)) return false
+                return isOwn(t, artist) || names(t.title, artist, a) || names(t.artist, artist, a)
+            }
+            return list.filter(::fits).maxByOrNull { score(artist, title, it) }
         }
     }
 }

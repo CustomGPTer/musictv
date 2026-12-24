@@ -104,10 +104,19 @@ object SearchState {
         return l.filter { h -> when (h) { is Hit.Song -> h.t.id in songs; is Hit.Person -> if (kid != null) kid.okArtists.any { it.id == h.a.id } else lib.blocked.none { it.id == h.a.id }; else -> kid == null } }
     }
 
-    fun run(scope: CoroutineScope, q: String, k: Find? = kind) {
+    /** Music was playing when the voice search began: it carries on once that's over, whether anything was heard or not. */
+    private var pausedForVoice = false
+    fun beforeVoice() { if (Playback.active.value) { pausedForVoice = true; Playback.pause() } }
+    fun afterVoice() { if (pausedForVoice) { pausedForVoice = false; Playback.resume() } }
+
+    /** Kept under recent searches: only for something somebody asked for or opened, never the half words on the way there. */
+    fun remember(q: String = searched) { if (q.isNotBlank() && Core.settings.value.searchHistory && Core.kids == null) Core.library.addSearch(q.trim()) }
+
+    /** [asked] is false for the results that come up by themselves while the word is still being spelt. */
+    fun run(scope: CoroutineScope, q: String, k: Find? = kind, asked: Boolean = true) {
         val t = q.trim(); if (t.isBlank()) return
         searched = t; kind = k
-        if (Core.settings.value.searchHistory && Core.kids == null) Core.library.addSearch(t)
+        if (asked) remember(t)
         job?.cancel(); val mine = ++token
         rows.clear(); hits.clear(); next = null; error = null; loading = true
         job = scope.launch {
@@ -155,7 +164,7 @@ fun SearchScreen() {
     val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r -> r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { query = it; st.run(scope, it) } }
     val canVoice = remember { Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).resolveActivity(ctx.packageManager) != null }
     fun listen() {
-        val go = { runCatching { Playback.pause(); voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH).putExtra(RecognizerIntent.EXTRA_PROMPT, "Say a song or an artist")) }.onFailure { Overlays.toast("This TV has no voice search") } }
+        val go = { runCatching { st.beforeVoice(); voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH).putExtra(RecognizerIntent.EXTRA_PROMPT, "Say a song or an artist")) }.onFailure { st.afterVoice(); Overlays.toast("This TV has no voice search") } }
         if (s.voiceNoticeShown) { go(); return }
         Overlays.show(PanelSpec("Voice search", listOf(PanelItem("Start listening", icon = Icons.Rounded.Mic) { Core.settings.update { it.copy(voiceNoticeShown = true) }; go() }),
             subtitle = "This uses your TV's own voice service. On most Google TVs that's Google's, so Google hears what you say. Nothing else leaves the TV."))
@@ -164,13 +173,13 @@ fun SearchScreen() {
     LaunchedEffect(Nav.pendingSearch) { Nav.pendingSearch?.let { query = it; st.run(scope, it); Nav.pendingSearch = null } }
     LaunchedEffect(Unit) { LinkInput.text.collect { t -> if (t != null && Overlays.keyboard == null) { query = t; LinkInput.text.value = null; st.run(scope, t) } } }
     LaunchedEffect(Unit) {
-        // A newer letter cancels the wait, so half a word is never searched or remembered.
+        // A newer letter cancels the wait. Spelling with a remote is slow, so what's found on the way is shown but not remembered.
         snapshotFlow { query }.distinctUntilChanged().collectLatest { q ->
             if (q.isBlank()) { suggestions = emptyList(); return@collectLatest }
             delay(400)
             if (kids == null) suggestions = withContext(Dispatchers.IO) { runCatching { Core.finder.suggestions(q) }.getOrDefault(emptyList()) }.take(5)
             delay(700)
-            if (q.trim().length >= 3 && q == query && q.trim() != st.searched) st.run(scope, q)
+            if (q.trim().length >= 3 && q == query && q.trim() != st.searched) st.run(scope, q, asked = false)
         }
     }
 
@@ -201,12 +210,12 @@ fun SearchScreen() {
         }
         Column(Modifier.weight(1f).fillMaxHeight()) {
             if (st.searched.isNotBlank() && kids == null) Row(Modifier.padding(start = 18.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                (listOf<Find?>(null) + Find.entries).forEach { k -> Chip(k?.label ?: "All", st.kind == k, { st.run(scope, st.searched, k) }) }
+                (listOf<Find?>(null) + Find.entries).forEach { k -> Chip(k?.label ?: "All", st.kind == k, { st.run(scope, st.searched, k, asked = false) }) }
             }
             val err = st.error; val none = if (st.kind == null) st.rows.values.all { it.isEmpty() } else st.hits.isEmpty()
             when {
                 st.searched.isBlank() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { EmptyState(Icons.Rounded.Search, "Find any song", if (canVoice) "Spell it here, say it with the microphone, or type it on your phone from Phone and party." else "Spell it here, or type it on your phone from Phone and party.") }
-                err != null && none -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { EmptyState(Icons.Rounded.WifiOff, "Couldn't search", err, action = "Try again", onAction = { st.run(scope, st.searched) }) }
+                err != null && none -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { EmptyState(Icons.Rounded.WifiOff, "Couldn't search", err, action = "Try again", onAction = { st.run(scope, st.searched, asked = false) }) }
                 st.loading && none -> Row(Modifier.padding(start = 20.dp, top = 30.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) { repeat(3) { Column { Shimmer(Modifier.width(CardWidth).aspectRatio(1f)); Spacer(Modifier.height(8.dp)); Shimmer(Modifier.width(110.dp).height(12.dp)) } } }
                 none -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { EmptyState(title = "Nothing found for “${st.searched}”", body = if (kids != null) "Only songs a grown-up has allowed show here." else "Try fewer words, or the artist and the song.") }
                 st.kind == null -> LazyColumn(state = rememberLazyListState(), contentPadding = PaddingValues(top = 6.dp, bottom = 90.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -226,10 +235,11 @@ fun SearchScreen() {
 
 @Composable
 private fun HitCard(h: Hit) {
+    val kept = { SearchState.remember() }
     when (h) {
-        is Hit.Song -> SongCard(h.t, { start(listOf(h.t), "Search", look = if (h.t.video) Look.VIDEO else null) }, wide = h.t.video)
-        is Hit.Person -> ArtistBubble(h.a, { Nav.go(Route.Person(h.a)) }, size = 112.dp)
-        is Hit.Record -> CoverCard(h.a.art(400), h.a.title, listOf(h.a.artist, h.a.year).filter { it.isNotBlank() }.joinToString("  ·  "), { Nav.go(Route.Record(h.a)) }, icon = Icons.Rounded.Album, onLong = { albumOptions(h.a) })
-        is Hit.Listing -> CoverCard(h.p.art(400), h.p.title, h.p.by, { Nav.go(Route.RemoteList(h.p)) }, stacked = true)
+        is Hit.Song -> SongCard(h.t, { kept(); start(listOf(h.t), "Search", look = if (h.t.video) Look.VIDEO else null) }, wide = h.t.video)
+        is Hit.Person -> ArtistBubble(h.a, { kept(); Nav.go(Route.Person(h.a)) }, size = 112.dp)
+        is Hit.Record -> CoverCard(h.a.art(400), h.a.title, listOf(h.a.artist, h.a.year).filter { it.isNotBlank() }.joinToString("  ·  "), { kept(); Nav.go(Route.Record(h.a)) }, icon = Icons.Rounded.Album, onLong = { albumOptions(h.a) })
+        is Hit.Listing -> CoverCard(h.p.art(400), h.p.title, h.p.by, { kept(); Nav.go(Route.RemoteList(h.p)) }, stacked = true)
     }
 }

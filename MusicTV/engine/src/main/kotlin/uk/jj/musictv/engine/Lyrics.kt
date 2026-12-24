@@ -33,17 +33,29 @@ object LyricsSource {
         val url = "https://lrclib.net/api/search".toHttpUrl().newBuilder().addQueryParameter("track_name", title)
             .apply { if (artist.isNotBlank()) addQueryParameter("artist_name", artist) }.build()
         val body = http.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { if (it.isSuccessful) it.body?.string() else null } ?: return null
-        return choose(body, duration, mustMatch)
+        return choose(body, duration, mustMatch, title)
+    }
+
+    /** One name as plain letters, so "Don't Stop" and "Dont Stop", or "You & Me" and "You and Me", are the same. */
+    private fun plain(s: String) = Names.key(s.replace("&", " and ").replace("'", "").replace("’", "")).split(' ').filter { it != "and" }.joinToString(" ")
+
+    /** Whether lyrics filed under [found] are for the song called [wanted]: 2 the same name, 1 the same with more after it, 0 another song. */
+    internal fun sameSong(wanted: String, found: String): Int {
+        val a = plain(wanted); val b = plain(found)
+        if (a.isEmpty() || b.isEmpty()) return if (wanted.trim().equals(found.trim(), true)) 2 else 0
+        return when { a.replace(" ", "") == b.replace(" ", "") -> 2; b.startsWith("$a ") || (b.length >= 4 && a.startsWith("$b ")) -> 1; else -> 0 }
     }
 
     /** The best match for a song this long: timed lines first, unless they're clearly from a different recording. */
-    fun choose(body: String, durationSec: Long, mustMatch: String = ""): Lyrics? {
+    fun choose(body: String, durationSec: Long, mustMatch: String = "", title: String = ""): Lyrics? {
         val arr = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull() ?: return null
         fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.takeIf { it.isString }?.content
         fun JsonObject.len() = (this["duration"] as? JsonPrimitive)?.content?.toDoubleOrNull() ?: 0.0
         val best = arr.mapNotNull { it as? JsonObject }
             .filter { (it["instrumental"] as? JsonPrimitive)?.content != "true" && (mustMatch.isBlank() || Names.key(it.str("artistName") ?: "").contains(Names.key(mustMatch))) }
-            .minByOrNull { o -> (if (durationSec > 0) abs(o.len() - durationSec) else 0.0) + if (o.str("syncedLyrics") != null) 0.0 else 8.0 } ?: return null
+            // The search answers with other songs by the same person too: only this one's words will do.
+            .filter { title.isBlank() || sameSong(title, it.str("trackName") ?: "") > 0 }
+            .minByOrNull { o -> (if (durationSec > 0) abs(o.len() - durationSec) else 0.0) + (if (o.str("syncedLyrics") != null) 0.0 else 8.0) + if (title.isBlank() || sameSong(title, o.str("trackName") ?: "") == 2) 0.0 else 6.0 } ?: return null
         val synced = best.str("syncedLyrics")
         val lines = if (synced != null && (durationSec <= 0 || abs(best.len() - durationSec) <= 4)) parse(synced) else emptyList()
         val plain = best.str("plainLyrics") ?: synced?.lineSequence()?.joinToString("\n") { it.substringAfter(']').trim() } ?: ""

@@ -99,4 +99,19 @@ class ShotsTest {
     }
     @Test fun profiles() { Seed.fill(); Core.profiles.replaceAll(listOf(Profile("main", "Alex"), Profile("b", "Sam", 1, 5), Profile("c", "Robin", 3, 3, kids = true))); Nav.stack.add(Route.Profiles); shot("42_profiles") }
     @Test fun station() { Seed.fill(); Nav.stack.add(Route.MakeStation(null)); shot("43_make_channel") }
+    /** The largest text on the playing screen, with the longest name there is room for. */
+    @Test fun largeText() {
+        fun big() = Seed.fill { it.copy(textSize = uk.jj.musictv.data.TextSize.LARGER) }
+        big(); playing(Look.COVER, 0); shot("50_large_cover"); Playback.preview(Now(queue = Queues.make(s.map { it.copy(title = "Northern Line, Last Train Home (The Long Way Round Version)", artist = "The Kestrel Club, Vesper & Lowe", album = "Copper & Rain, Collected") }), index = 1, look = Look.COVER, from = "Saturday kitchen")); settle(); snap("51_large_long")
+        keys(Key.DirectionDown); snap("52_large_controls"); playing(Look.LYRICS, 1); settle(); snap("53_large_lyrics")
+    }
+    @Test fun lightThemes() {
+        Seed.fill { it.copy(themeMode = ThemeMode.LIGHT, lightTheme = AppTheme.DAYLIGHT) }; Playback.preview(Now(queue = Queues.make(s), index = 2, error = Playback.NO_NET)); shot("54_light_daylight"); Core.settings.update { it.copy(lightTheme = AppTheme.MINT) }; Nav.stack.add(Route.LocalList("p1")); settle(); snap("55_light_mint")
+        Core.settings.update { it.copy(lightTheme = AppTheme.BLOSSOM, accent = uk.jj.musictv.data.Accent.AMBER) }; Nav.stack.clear(); Nav.tab = Tab.SETTINGS; settle(); snap("56_light_blossom")
+    }
+    @Test fun asking() {
+        Seed.fill(); shot("57_x"); Overlays.ask("New playlist", hint = "Give it a name") {}; settle(); snap("57_keyboard"); keys(Key.DirectionCenter); snap("58_keyboard_small"); Overlays.keyboard = null
+        Core.settings.update { it.copy(parentPinHash = "x", parentCodeHash = "y") }; uk.jj.musictv.ui.guardParent {}; settle(); snap("59_pin"); keys(Key.DirectionDown, Key.DirectionDown, Key.DirectionDown, Key.DirectionCenter, Key.DirectionUp, Key.DirectionCenter, Key.DirectionCenter); snap("60_code"); Overlays.pin = null
+        uk.jj.musictv.ui.showCode("48291736"); settle(); snap("61_code_shown")
+    }
 }

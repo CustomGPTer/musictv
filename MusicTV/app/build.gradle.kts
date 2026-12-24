@@ -20,8 +20,8 @@ android {
         applicationId = "uk.jj.musictv"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         buildConfigField("String", "FIX_KEY", "\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAELyxGQ1+CLCxzcjZ03bgPyk7+kjtz9w2FY7yApfzgkQOhIlwY2GRrFpAkXpjDNcyGNo/xMAAzY5/B4IHDPj3v+A==\"")
         buildConfigField("String", "RELEASE_REPO", "\"CustomGPTer/musictv\"")

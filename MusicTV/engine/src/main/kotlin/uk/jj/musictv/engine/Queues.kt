@@ -76,6 +76,12 @@ object Queues {
         return q.toMutableList().apply { add(to, removeAt(from)) }
     }
 
+    /** A new list for the host, with the songs guests are still waiting for kept in their place behind its first song. */
+    fun keepGuests(old: List<QueueItem>, oldIndex: Int, q: List<QueueItem>, index: Int): List<QueueItem> {
+        val waiting = old.drop(oldIndex + 1).filter { it.guest.isNotEmpty() }
+        return if (waiting.isEmpty()) q else arrange(after(q, index) { waiting + it }, index)
+    }
+
     /** Keeps the list from growing for ever while Endless or a channel plays: old songs drop off the front. */
     fun trim(q: List<QueueItem>, index: Int, keep: Int = 60): Pair<List<QueueItem>, Int> =
         if (index <= keep) q to index else q.drop(index - keep) to keep

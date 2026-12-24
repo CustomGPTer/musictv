@@ -38,7 +38,8 @@ object Files {
 
     val drives = MutableStateFlow<List<Drive>>(emptyList())
     val scanning = MutableStateFlow(false)
-    private val TYPES = setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma", "mka", "aiff", "aif")
+    /** Kinds the player can really play (it has no way of reading WMA or AIFF). */
+    internal val TYPES = setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "mka")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val store by lazy { File(Core.app.filesDir, "data/tags.json") }
     private val tags = HashMap<String, Tags>()
@@ -109,6 +110,8 @@ object Files {
 
     private fun track(uri: Uri, where: String, size: Long, file: String, open: (MediaMetadataRetriever) -> Unit): Track {
         val k = "$where|$size"; val id = id(where)
+        // Covers are kept where the TV may clear them; one that has gone is taken from the song again.
+        tags[k]?.let { if (it.art.isNotBlank() && Uri.parse(it.art).path?.let { p -> File(p).exists() } != true) tags.remove(k) }
         val g = tags.getOrPut(k) {
             val m = MediaMetadataRetriever()
             try {
@@ -130,7 +133,8 @@ object Files {
         for (base in from) runCatching {
             c.contentResolver.query(base, arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.ALBUM, MediaStore.Audio.Media.DURATION, MediaStore.Audio.Media.DISPLAY_NAME),
                 "${MediaStore.Audio.Media.IS_MUSIC} != 0", null, "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE")?.use { q ->
-                while (q.moveToNext() && out.size < 6000) { val u = ContentUris.withAppendedId(base, q.getLong(0)).toString()
+                while (q.moveToNext() && out.size < 6000) { if ((q.getString(5) ?: "").substringAfterLast('.', "mp3").lowercase() !in TYPES) continue
+                    val u = ContentUris.withAppendedId(base, q.getLong(0)).toString()
                     out += Track(id(u), q.getString(1) ?: "Song", q.getString(2)?.takeIf { it != "<unknown>" } ?: "", album = q.getString(3)?.takeIf { it != "<unknown>" } ?: "", durationSec = q.getLong(4) / 1000, uri = u) to (q.getString(5) ?: "") }
             }
         }

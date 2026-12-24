@@ -64,7 +64,7 @@ fun DimHost() {
     val s by Core.settings.flow.collectAsState()
     LaunchedEffect(Unit) {
         while (true) { delay(5_000); val x = Core.settings.value
-            if (!Idle.dim && !Idle.asking && !Overlays.any && shouldDim(Idle.idleMs(), x.idleMinutes, x.idleView, Playback.now.value, Nav.top is Route.Player, Party.on.value, Playback.active.value)) Idle.dim = true
+            if (!Idle.dim && !Idle.asking && shouldDim(Idle.idleMs(), x.idleMinutes, x.idleView, Playback.now.value, Nav.top is Route.Player, Party.on.value, Playback.active.value)) Idle.dim = true
             // Something started that shouldn't be dimmed (a phone put a video on).
             else if (Idle.dim && Playback.now.value.let { it.look == Look.VIDEO && it.hasVideo } && Nav.top is Route.Player) Idle.dim = false }
     }

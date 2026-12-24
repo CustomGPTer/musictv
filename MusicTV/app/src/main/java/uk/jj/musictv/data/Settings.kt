@@ -132,6 +132,8 @@ data class Settings(
     // Profiles and parental lock
     val askWho: Boolean = true,
     val parentPinHash: String = "",
+    /** Hash of the code shown once when the grown-up PIN was made. */
+    val parentCodeHash: String = "",
     // Phone and party
     val linkEnabled: Boolean = true,
     val tvName: String = "",

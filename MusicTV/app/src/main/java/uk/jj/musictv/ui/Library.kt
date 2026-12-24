@@ -318,10 +318,11 @@ fun FilesScreen() {
             if (busy) CircularProgressIndicator(color = pal.accent, strokeWidth = 3.dp) else EmptyState(Icons.Rounded.Usb, "No music found", "Music TV plays MP3, M4A, FLAC, OGG, Opus and WAV files. Some TVs hide USB drives from apps; Choose a folder gets round that.")
         }
         else LazyColumn(contentPadding = PaddingValues(top = 14.dp, bottom = 80.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            for (d in drives.filter { it.tracks.isNotEmpty() }) {
-                item(key = d.name + d.tracks.size) {
-                    val folders = listOf("All songs" to d.tracks) + d.folders.entries.map { it.key to it.value }
-                    TvRow(d.name, folders, sub = Fmt.songs(d.tracks.size), key = { it.first }) { i, (n, l) ->
+            // Two sticks can have the same name, and a folder can be called "All songs": places are told apart by where they are.
+            drives.filter { it.tracks.isNotEmpty() }.forEachIndexed { at, d ->
+                item(key = "drive$at") {
+                    val folders = listOf(Triple("all", "All songs", d.tracks)) + d.folders.entries.map { Triple("in " + it.key, it.key, it.value) }
+                    TvRow(d.name, folders, sub = Fmt.songs(d.tracks.size), key = { it.first }) { i, (_, n, l) ->
                         CoverCard(l.firstOrNull { it.thumb.isNotBlank() }?.thumb ?: "", n.substringAfterLast('/'), Fmt.songs(l.size), { Nav.go(Route.Folder(if (i == 0) d.name else n.substringAfterLast('/'), l)) }, icon = if (i == 0) Icons.Rounded.MusicNote else Icons.Rounded.Folder)
                     }
                 }

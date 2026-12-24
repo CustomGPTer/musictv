@@ -71,23 +71,41 @@ object Names {
     private val TRAILING = Regex("(?i)\\s+(official\\s+)?(music\\s+)?(video|audio|lyric video|lyrics)$")
     private val STRIP = Regex("(?i)[(\\[][^)\\]]*[)\\]]|[^\\p{L}\\p{Nd} ]")
     private val DASH = Regex("\\s+[-–—]\\s+")
+    private val EXPLICIT = Regex("(?i)(?<!non[- ])(?<!not )\\b(explicit|uncensored|parental advisory)\\b")
+    /** What follows the dash is only a kind of upload: "Chasing Cars - Official Video". */
+    private val ONLY_KIND = Regex("(official|music|lyrics?|video|audio|visuali[sz]er|clip|hd|hq|4k|uhd)( (official|music|lyrics?|video|audio|visuali[sz]er|clip|hd|hq|4k|uhd))*")
+    /** What follows the dash is a version of the same song, never the song itself: "Fix You - Live in Buenos Aires". */
+    private val ONLY_VERSION = Regex("live|(live|recorded|performed) (in(?! the moment)|at|from|on|for|version|session|performance|video|acoustic|(19|20)\\d\\d)( .*)?|(acoustic|unplugged|demo|instrumental|karaoke|stripped)( (version|video|audio|session|mix|live|performance))*|" +
+        "((19|20)\\d\\d )?(digital )?remaster(ed)?( version)?( (19|20)\\d\\d)?|(remix|cover)|(radio|single|album|original|extended|club|piano|orchestral|full|video) (edit|mix|version|remix)")
 
-    /** "Queen – Bohemian Rhapsody (Official Video Remastered)" by "Queen Official" becomes "Bohemian Rhapsody" by "Queen". */
-    fun clean(t: Track): Track {
+    /**
+     * "Queen – Bohemian Rhapsody (Official Video Remastered)" by "Queen Official" becomes "Bohemian Rhapsody" by "Queen".
+     * [own] says the upload is on the artist's own page, so nobody else's name is ever read out of the title.
+     */
+    fun clean(t: Track, own: Boolean = false): Track {
         if (t.isLocal) return t
+        // The title is the only place many videos say so, and tidying takes the words out.
+        val explicit = t.explicit || saysExplicit(t.title)
         var artist = artist(t.artist)
         var title = TAIL.replace(NOISE.replace(t.title, ""), "").trim().trim('"', '“', '”')
         val parts = DASH.split(title, 2)
         if (parts.size == 2) {
             val a = key(parts[0]); val b = key(parts[1]); val mine = key(artist)
             if (mine.isNotEmpty() && (a == mine || a.startsWith("$mine ") || mine.startsWith("$a ") || mine.replace(" ", "") == a.replace(" ", ""))) { title = parts[1]; if (a.length >= mine.length || mine.startsWith("$a ")) artist = parts[0].trim() }
-            else if (b == mine) title = parts[0]
+            else if (b == mine || ONLY_KIND.matches(b)) title = parts[0]
+            else if (own || ONLY_VERSION.matches(b)) {}
             // An upload by somebody else ("Artist - Song" on a fan's channel): the name in the title is the artist.
             else if (t.video && a.isNotEmpty() && parts[0].length <= 48) { artist = parts[0].trim(); title = parts[1] }
         }
         title = TRAILING.replace(title, "").trim().trim('"', '“', '”')
-        return t.copy(title = title.ifBlank { t.title }, artist = artist)
+        return t.copy(title = title.ifBlank { t.title }, artist = artist, explicit = explicit)
     }
+
+    private val PLAYS = Regex("(?i)\\d[\\d.,]*[\\s\\u00a0\\u202f]*[kmbn]*[\\s\\u00a0\\u202f]*(plays?|views?)")
+    /** Not a name at all: "50k plays", which 1.0.0 kept as the artist of songs from albums. */
+    fun isCount(artist: String) = PLAYS.matches(artist.trim())
+
+    fun saysExplicit(title: String) = EXPLICIT.containsMatchIn(title)
 
     fun artist(name: String?): String = (name ?: "").removeSuffix(" - Topic").replace(Regex("(?i)\\s*(official|vevo|\\btv\\b)$"), "").trim().ifEmpty { name ?: "" }
 
@@ -96,6 +114,9 @@ object Names {
 
     /** The same song, however it was uploaded: title and first artist. */
     fun songKey(t: Track): String = key(clean(t).title) + "|" + key(clean(t).artist.split(',', '&').first())
+
+    /** A name with everything but its letters and digits gone, for channels that run their words together ("TaylorSwiftVEVO"). */
+    fun tight(s: String): String = artist(artist(s)).lowercase().removePrefix("the ").replace(Regex("[^\\p{L}\\p{Nd}]"), "")
 
     fun sameArtist(a: String, b: String): Boolean {
         val x = key(artist(a)); val y = key(artist(b))

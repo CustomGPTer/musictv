@@ -141,6 +141,14 @@ object Playback {
     private var loadJob: Job? = null; private var planJob: Job? = null; private var fadeJob: Job? = null; private var repairJob: Job? = null; private var topUpJob: Job? = null; private var noteJob: Job? = null
     private var mending = false; private var stage = 0; private var fails = 0; private var waitingForNet = false
     private var counted = false
+    /** Whether the song in hand is meant to be sounding, and from where. A song still loading has nothing on the player to ask. */
+    private var wantPlay = false; private var wantAt = 0L
+    /** The sleep timer (or nobody answering "Still listening?") is fading the music out. Only a person choosing something else stops that. */
+    private var dozing = false
+    /** The list has played to its end and nothing has been pressed since. */
+    private var finished = false
+    /** A sing-along copy is on: which place in the queue it has, and the view to go back to after it. */
+    private var singing: Pair<Long, Look>? = null
     private val ignored = HashSet<String>()
 
     private enum class Plan { NONE, APPENDED, READY }
@@ -156,7 +164,7 @@ object Playback {
         applySound()
         scope.launch { Core.settings.flow.map { Triple(it.eq, it.evenVolume, it.night) }.distinctUntilChanged().collect { applySound() } }
         scope.launch { Core.settings.flow.map { it.crossfade to it.saveData }.distinctUntilChanged().collect { if (_now.value.track != null) replan() } }
-        Core.onReconnect { scope.launch { delay(1200); if (waitingForNet) { waitingForNet = false; retry() } else Ahead.retry() } }
+        Core.onReconnect { scope.launch { delay(1200); if (waitingForNet && wantPlay) { waitingForNet = false; retry() } else Ahead.retry() } }
         // TV switched off or gone to standby: stop, rather than play on to a dark room.
         runCatching { ctx.registerReceiver(object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) { pause() } }, IntentFilter(Intent.ACTION_SCREEN_OFF)) }
         scope.launch { Core.scope.launch { Ahead.clear() } }
@@ -173,29 +181,35 @@ object Playback {
         val first = if (shuffle && start == 0) ok.indices.random() else ok.indexOfFirst { it.index >= start }.coerceAtLeast(0)
         var q = Queues.make(ok.map { it.value }); var at = first
         if (shuffle) { q = listOf(q[first]) + q.filterIndexed { i, _ -> i != first }; at = 0; q = Queues.shuffle(q, 0) }
+        q = withGuests(q, at)
         fails = 0
-        _now.value = _now.value.copy(queue = q, index = at, shuffle = shuffle, from = from, station = null, repeat = if (_now.value.repeat == Repeat.ONE) Repeat.OFF else _now.value.repeat, look = look ?: songLook())
+        // A new list starts as itself: Repeat belonged to the last one, and would stop a mix from ever growing.
+        _now.value = _now.value.copy(queue = q, index = at, shuffle = shuffle, from = from, station = null, repeat = Repeat.OFF, look = look ?: songLook())
+        singing = null
         begin(at)
     }
 
+    /** During a party, songs guests are still waiting for stay in line behind whatever the host puts on. */
+    private fun withGuests(q: List<QueueItem>, at: Int, old: Now = _now.value) = if (uk.jj.musictv.core.Party.on.value) Queues.keepGuests(old.queue, old.index, q, at) else q
+
     /** Coming from a channel (video) back to ordinary songs goes back to the look you like for songs. */
-    private fun songLook(): Look = if (_now.value.station != null || _now.value.track == null) Core.settings.value.songLook else _now.value.look
+    private fun songLook(): Look = singing?.second ?: if (_now.value.station != null || _now.value.track == null) Core.settings.value.songLook else _now.value.look
 
     /** Turns on a music channel: videos, one after another, for as long as you like. */
     fun playStation(st: Station) {
         if (Core.kids != null && !st.own) { say("Channels aren't on ${Core.kids?.name}'s approved list"); return }
-        session++; val sid = session
+        session++; val sid = session; val before = _now.value
         halt()
-        fails = 0
+        fails = 0; wantPlay = true; wantAt = 0; waitingForNet = false; singing = null
         _now.value = _now.value.copy(queue = emptyList(), index = -1, loading = true, error = null, from = st.name, station = st, look = Look.VIDEO, shuffle = false, repeat = Repeat.OFF, lyrics = null)
         loadJob = scope.launch {
             // Two quickly so it starts at once; topUp brings the rest.
             var got = withContext(Dispatchers.IO) { Core.visible(Core.tuner.more(st, 2, emptySet())) }
             if (got.isEmpty()) got = withContext(Dispatchers.IO) { Core.visible(Core.tuner.more(st, 3, emptySet())) }
             if (sid != session) return@launch
-            if (got.isEmpty()) { _now.value = _now.value.copy(loading = false, error = if (Core.online()) "Couldn't tune in to ${st.name}. Press OK to try again." else NO_NET); waitingForNet = !Core.online(); return@launch }
-            _now.value = _now.value.copy(queue = Queues.make(got), index = 0)
-            begin(0)
+            if (got.isEmpty()) { _now.value = _now.value.copy(loading = false, error = if (Core.online()) "Couldn't tune in to ${st.name}. Press OK to try again." else NO_NET); waitingForNet = !Core.online() && wantPlay; return@launch }
+            _now.value = _now.value.copy(queue = withGuests(Queues.make(got), 0, before), index = 0)
+            begin(0, play = wantPlay)
         }
     }
 
@@ -207,16 +221,22 @@ object Playback {
 
     fun resumeLast(r: Resume = Core.library.value.resume, play: Boolean = true) {
         if (r.queue.isEmpty()) return
-        val st = r.stationId.takeIf { it.isNotBlank() }?.let { id -> uk.jj.musictv.engine.Stations.byId(id) ?: Core.library.value.stations.firstOrNull { it.id == id } }
-        _now.value = _now.value.copy(queue = r.queue, index = r.index.coerceIn(0, r.queue.size - 1), from = r.from, station = st, look = if (st != null) Look.VIDEO else Core.settings.value.songLook, shuffle = false)
-        begin(_now.value.index, r.positionMs, play)
+        // The list may be from before this became a Kids profile, or a song may have come off the approved list since.
+        val was = r.index.coerceIn(0, r.queue.size - 1); val ok = r.queue.withIndex().filter { Core.mayPlay(it.value.track) }
+        if (ok.isEmpty()) { say("That isn't on ${Core.kids?.name ?: "this profile"}'s approved list"); return }
+        val i = ok.indexOfFirst { it.index >= was }.takeIf { it >= 0 } ?: 0
+        val st = r.stationId.takeIf { it.isNotBlank() }?.let { id -> uk.jj.musictv.engine.Stations.byId(id) ?: Core.library.value.stations.firstOrNull { it.id == id } }?.takeIf { Core.kids == null || it.own }
+        singing = null
+        _now.value = _now.value.copy(queue = withGuests(ok.map { it.value }, i), index = i, from = r.from, station = st, look = if (st != null) Look.VIDEO else Core.settings.value.songLook, shuffle = false)
+        begin(i, if (ok[i].index == was) r.positionMs else 0, play)
     }
 
     fun next() {
         val n = _now.value
         val to = following(user = true)
         if (to == null) {
-            if (n.station != null || (Core.settings.value.endless && Core.kids == null)) { scope.launch { _now.value = _now.value.copy(loading = true); topUp(force = true)?.join(); following(true)?.let { begin(it) } ?: run { _now.value = _now.value.copy(loading = false) } } }
+            // Something else may be chosen while the next songs are being found: then this Next is no longer wanted.
+            if (n.station != null || (Core.settings.value.endless && Core.kids == null)) { val sid = session; scope.launch { _now.value = _now.value.copy(loading = true); topUp(force = true)?.join(); if (sid != session) return@launch; following(true)?.let { begin(it) } ?: run { _now.value = _now.value.copy(loading = false) } } }
             else say("That's the last song")
             return
         }
@@ -232,18 +252,36 @@ object Playback {
 
     fun jump(uid: Long) { val i = _now.value.queue.indexOfFirst { it.uid == uid }; if (i >= 0) { fails = 0; begin(i) } }
 
-    fun toggle() { val n = _now.value; when { n.track == null -> if (n.station != null && n.error != null) playStation(n.station) else resumeLast(); n.error != null -> retry(); deck.player.playWhenReady -> pause(); else -> resume() } }
+    fun toggle() {
+        val n = _now.value
+        when {
+            n.track == null -> when { !Core.unlocked -> {}; n.station != null && n.error != null -> playStation(n.station); n.station != null && n.loading -> if (wantPlay) pause() else wantPlay = true; else -> resumeLast() }
+            n.error != null -> retry(); wantPlay -> pause(); else -> resume()
+        }
+    }
 
     fun resume() {
         if (_now.value.error != null) { retry(); return }
         if (_now.value.track == null) return
         if (!focus()) { say("Another app is using the sound"); return }
+        pausedByOther = false; finished = false; wantPlay = true
+        // Stopped from outside, or taken off the player some other way: it has to be loaded again.
+        if ((!onDeck() || deck.player.playbackState == Player.STATE_IDLE) && loadJob?.isActive != true && repairJob?.isActive != true) { begin(_now.value.index, place()); return }
         if (deck.player.playbackState == Player.STATE_ENDED) deck.player.seekTo(0)
         deck.player.play()
     }
-    fun pause() { deck.player.pause(); finishFade(); keep(now = true) }
+    /** Quiet until somebody asks for music again: nothing that was waiting (the internet, another app) starts it by itself. */
+    fun pause() {
+        if (_now.value.error == NO_NET) _now.value = _now.value.copy(error = NO_NET_PAUSED)
+        wantPlay = false; waitingForNet = false; pausedByOther = false; deck.player.pause(); finishFade(); keep(now = true)
+    }
 
-    fun seekTo(ms: Long) { deck.player.seekTo(ms.coerceIn(0, (length() - 1500).coerceAtLeast(0))); replanIfFading() }
+    /** The player holds the song the queue says is on. */
+    private fun onDeck() = _now.value.item?.uid.let { it != null && it == deck.uid } && deck.player.mediaItemCount > 0
+    /** How far in the song is, or where it's going to start when it hasn't loaded yet. */
+    private fun place(): Long = if (onDeck()) deck.player.currentPosition else wantAt
+
+    fun seekTo(ms: Long) { if (!onDeck()) return; finished = false; deck.player.seekTo(ms.coerceIn(0, (length() - 1500).coerceAtLeast(0))); if (!dozing) replanIfFading() }
     fun seekBy(ms: Long) = seekTo(deck.player.currentPosition + ms)
     /** Tests only: a fixed place in the song. */
     @androidx.annotation.VisibleForTesting var testPosition: Long? = null
@@ -254,6 +292,7 @@ object Playback {
 
     fun stop() {
         session++; halt(); abandon()
+        wantPlay = false; wantAt = 0; waitingForNet = false; pausedByOther = false; finished = false; singing = null
         _now.value = Now(look = Core.settings.value.songLook, repeat = _now.value.repeat)
         refreshActive()
     }
@@ -261,7 +300,7 @@ object Playback {
     /** Stops both players and everything planned, without touching the queue. */
     private fun halt() {
         remember(); loadJob?.cancel(); planJob?.cancel(); repairJob?.cancel(); fadeJob?.cancel(); topUpJob?.cancel()
-        plan = Plan.NONE; planUid = 0
+        plan = Plan.NONE; planUid = 0; dozing = false
         decks.forEach { it.empty(); it.player.volume = duck }
     }
 
@@ -285,7 +324,12 @@ object Playback {
     fun guestAdd(t: Track, guest: String, name: String) {
         val n = _now.value
         if (n.track == null) { _now.value = n.copy(queue = listOf(QueueItem(t, Queues.uid(), by = name, guest = guest, votes = setOf(guest))), index = 0, from = "Party", station = null, look = songLook()); begin(0) }
-        else setQueue(Queues.guest(n.queue, n.index, t, guest, name))
+        else {
+            // A list that had finished (or stuck on a song that won't play) has nobody else to start it again.
+            val over = n.upcoming.isEmpty() && (finished || (n.error != null && !waitingForNet))
+            setQueue(Queues.guest(n.queue, n.index, t, guest, name))
+            if (over && _now.value.upcoming.isNotEmpty()) { fails = 0; begin(_now.value.index + 1) }
+        }
     }
     fun guestVote(uid: Long, guest: String, on: Boolean) { val n = _now.value; setQueue(Queues.vote(n.queue, n.index, uid, guest, on)) }
 
@@ -298,10 +342,14 @@ object Playback {
             val k = withContext(Dispatchers.IO) { runCatching { Core.finder.karaoke(t) }.getOrNull() }
             if (sid != session) return@launch
             if (k == null || !Core.mayPlay(k)) { say("No sing-along version found. The lyrics are on the Lyrics view."); setLook(Look.LYRICS); return@launch }
-            val n = _now.value
-            _now.value = n.copy(queue = Queues.next(n.queue, n.index, listOf(k)), look = Look.VIDEO)
-            begin(n.index + 1)
+            singNow(k)
         }
+    }
+    internal fun singNow(k: Track) {
+        val n = _now.value; val q = Queues.make(listOf(k)).first(); val back = singing?.second ?: n.look
+        _now.value = n.copy(queue = n.queue.take(n.index + 1) + q + n.queue.drop(n.index + 1), look = Look.VIDEO)
+        singing = q.uid to back
+        begin(n.index + 1)
     }
 
     // ------------------------------------------------------------------ cover, lyrics, video, visualiser
@@ -310,6 +358,7 @@ object Playback {
 
     fun setLook(l: Look) {
         val n = _now.value; if (n.look == l) return
+        singing = null      // a view picked by hand is kept
         _now.value = n.copy(look = l)
         if (n.station == null) Core.settings.update { it.copy(songLook = l) }
         if (n.track == null) return
@@ -326,21 +375,30 @@ object Playback {
 
     /** Swaps the sound-only stream for one with a picture, at the same spot when it's the same recording. */
     private fun showVideo() {
-        val t = _now.value.track ?: return; val sid = session; val uid = _now.value.item!!.uid
-        if (t.isLocal) return
+        val item = _now.value.item ?: return; val t = item.track; val sid = session; val uid = item.uid
+        if (t.isLocal || dozing) return
+        // Nothing playable of this song is on the player yet (still loading, or being mended): start it again with its picture.
+        val cold = !onDeck() || deck.player.playbackState == Player.STATE_IDLE; val from = place()
         repairJob?.cancel(); planJob?.cancel(); finishFade()
         loadJob?.cancel()
         loadJob = scope.launch {
+            if (cold) {
+                wantAt = from; _now.value = _now.value.copy(loading = true, error = null)
+                try { load(sid, item, from) } catch (c: CancellationException) { throw c } catch (e: Throwable) { if (sid == session) trouble(e, from); return@launch }
+                if (sid == session && _now.value.look == Look.VIDEO && !_now.value.hasVideo) { say("There's no video for this song"); setLook(Look.COVER) }
+                return@launch
+            }
             _now.value = _now.value.copy(note = "Finding the video…")
             val s = try { resolve(t, true) } catch (c: CancellationException) { throw c } catch (e: Throwable) { null }
             if (sid != session) return@launch
             _now.value = _now.value.copy(note = null)
             if (s == null || !s.video) { say("There's no video for this song"); setLook(Look.COVER); return@launch }
             if (_now.value.look != Look.VIDEO) return@launch
-            val was = deck.player.playWhenReady; val at = deck.player.currentPosition
+            val at = deck.player.currentPosition
             val same = s.id == deck.playingId || (s.seconds > 0 && t.durationSec > 0 && abs(s.seconds - t.durationSec) <= 3)
-            put(deck, s, uid, if (same) at else 0, was)
-            _now.value = _now.value.copy(hasVideo = true, videoHeight = s.height, parts = if (same) _now.value.parts else emptyList())
+            put(deck, s, uid, if (same) at else 0, wantPlay)
+            _now.value = _now.value.copy(hasVideo = true, videoHeight = s.height)
+            skipsFor(t, s.id)
         }
     }
 
@@ -367,8 +425,10 @@ object Playback {
         var id = swap?.id ?: t.id
         if (!video) Ahead.file(t.id)?.let { return Source(ProgressiveMediaSource.Factory(DefaultDataSource.Factory(ctx)).createMediaSource(item(t, Uri.fromFile(it).toString())), id, "ahead", false, 0) }
         if (video && !(swap ?: t).video) {
-            val v = if (t.id in videoIds) videoIds[t.id] else withContext(Dispatchers.IO) { runCatching { Core.finder.videoFor(t.artist.split(',').first(), t.title) }.getOrNull() }.also { videoIds[t.id] = it }
-            if (v != null && Core.profiles.current.let { !it.kids || it.approves(v) }) id = v.id
+            // A child's comes from the artist's own page and nowhere else, whatever anyone has called an upload.
+            val kid = Core.kids; val key = if (kid != null) "kid:" + t.id else t.id; val who = t.artist.split(',').first()
+            val v = if (key in videoIds) videoIds[key] else withContext(Dispatchers.IO) { runCatching { if (kid == null) Core.finder.videoFor(who, t.title) else if (t.artistId.isBlank()) null else Core.finder.ownVideo(t.artistId, who, t.title) }.getOrNull() }.also { videoIds[key] = it }
+            if (v != null && (kid == null || kid.approves(v))) id = v.id
         }
         val d = Core.details(id)
         if (d.item.isLive || (d.streams.isEmpty() && d.hlsUrl.isNotBlank())) return Source(HlsMediaSource.Factory(chunks).createMediaSource(item(t, d.hlsUrl)), id, d.engine, true, 0)
@@ -402,31 +462,39 @@ object Playback {
         val q = _now.value.queue; val it = q.getOrNull(index) ?: return
         session++; val sid = session
         halt()
-        stage = 0; codecFails = 0; mending = false; waitingForNet = false
-        val (tq, ti) = Queues.trim(q, index)
+        stage = 0; codecFails = 0; mending = false; waitingForNet = false; pausedByOther = false; finished = false
+        // The sing-along copy is over: back to the view that was on before it.
+        singing?.let { (uid, look) -> if (uid != it.uid) { singing = null; _now.value = _now.value.copy(look = look) } }
+        val (tq, ti) = trimmed(q, index)
         _now.value = _now.value.copy(queue = tq, index = ti, loading = true, error = null, note = null, hasVideo = false, lyrics = null, lyricsBusy = false, parts = emptyList())
-        if (play && !focus()) say("Another app is using the sound")
+        wantAt = at; wantPlay = play && focus()
+        if (play && !wantPlay) say("Another app is using the sound. Press Play to try again.", 6000)
         loadJob = scope.launch {
-            try { load(sid, it, at, play) } catch (c: CancellationException) { throw c } catch (e: Throwable) { if (sid == session) trouble(e, at, play) }
+            try { load(sid, it, at) } catch (c: CancellationException) { throw c } catch (e: Throwable) { if (sid == session) trouble(e, at) }
         }
-        around(it.track, sid)
+        around(it.track)
         refreshActive()
     }
 
-    private suspend fun load(sid: Long, it: QueueItem, at: Long, play: Boolean) {
+    /** Pressing Pause or Play while it loads counts, so whether it starts is only decided once it's here. */
+    private suspend fun load(sid: Long, it: QueueItem, at: Long) {
         val s = resolve(it.track, _now.value.look == Look.VIDEO)
         if (sid != session) return
         deck.chain.newSong(Core.gainFor(it.track.id)); deck.player.volume = duck
-        put(deck, s, it.uid, at, play)
+        put(deck, s, it.uid, at, wantPlay)
         _now.value = _now.value.copy(hasVideo = s.video && _now.value.look == Look.VIDEO, videoHeight = s.height)
         ensureService()
-        if (play && s.video && _now.value.look != Look.VIDEO) picture(false)
+        if (s.video && _now.value.look != Look.VIDEO) picture(false)
+        skipsFor(it.track, s.id)
     }
+
+    /** Channels and long evenings of Endless shed old songs. A list you chose is never shortened, or Repeat all would lose its start. */
+    private fun trimmed(q: List<QueueItem>, index: Int): Pair<List<QueueItem>, Int> = when { _now.value.station != null -> Queues.trim(q, index); _now.value.repeat == Repeat.ALL -> q to index; else -> Queues.trim(q, index, 1500) }
 
     private val lyricsCache = object : LinkedHashMap<String, Lyrics?>(32, 0.75f, true) { override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Lyrics?>?) = size > 40 }
 
     /** Everything that goes with a song: lyrics, the parts to skip, the last-played note. */
-    private fun around(t: Track, sid: Long) {
+    private fun around(t: Track) {
         counted = false; ignored.clear()
         keep(now = true)
         if (lyricsCache.containsKey(t.id)) _now.value = _now.value.copy(lyrics = lyricsCache[t.id], lyricsBusy = false)
@@ -438,9 +506,16 @@ object Playback {
                 if (_now.value.track?.id == t.id) _now.value = _now.value.copy(lyrics = r.getOrNull(), lyricsBusy = false)
             }
         }
-        if (!t.isLocal && Core.settings.value.skip != SkipMode.OFF) scope.launch {
-            val p = withContext(Dispatchers.IO) { runCatching { Core.skips.segments(t.id, listOf("music_offtopic", "sponsor", "selfpromo", "interaction", "intro", "outro")) }.getOrDefault(emptyList()) }
-            if (sid == session || _now.value.track?.id == t.id) _now.value = _now.value.copy(parts = p.filter { s -> s.action == "skip" && s.end - s.start >= 1.0 })
+    }
+
+    /** The parts to skip, for the upload that's really playing: another copy, or the video, has its own times. */
+    private fun skipsFor(t: Track, id: String) {
+        if (_now.value.parts.isNotEmpty()) _now.value = _now.value.copy(parts = emptyList())
+        if (t.isLocal || Core.settings.value.skip == SkipMode.OFF) return
+        val uid = _now.value.item?.uid
+        scope.launch {
+            val p = withContext(Dispatchers.IO) { runCatching { Core.skips.segments(id, listOf("music_offtopic", "sponsor", "selfpromo", "interaction", "intro", "outro")) }.getOrDefault(emptyList()) }
+            if (_now.value.item?.uid == uid && deck.playingId == id) _now.value = _now.value.copy(parts = p.filter { s -> s.action == "skip" && s.end - s.start >= 1.0 })
         }
     }
 
@@ -507,9 +582,11 @@ object Playback {
         val i = _now.value.queue.indexOfFirst { it.uid == uid }; if (i < 0) return
         session++; stage = 0
         plan = Plan.NONE; planUid = 0
-        val (q, x) = Queues.trim(_now.value.queue, i)
+        finished = false; wantAt = 0
+        val (q, x) = trimmed(_now.value.queue, i)
         _now.value = _now.value.copy(queue = q, index = x, loading = false, error = null, note = null, hasVideo = false, lyrics = null, parts = emptyList())
-        around(q[x].track, session)
+        around(q[x].track); skipsFor(q[x].track, deck.playingId)
+        if (dozing) { sleepNow(); return }
         if (_now.value.sleepEnd) { _now.value = _now.value.copy(sleepEnd = false); pause(); return }
         replan()
     }
@@ -534,7 +611,7 @@ object Playback {
             old.empty(); old.player.volume = duck
         }
     }
-    private fun finishFade() { if (fadeJob?.isActive == true) { fadeJob?.cancel(); spare.empty(); deck.player.volume = duck } }
+    private fun finishFade() { dozing = false; if (fadeJob?.isActive == true) { fadeJob?.cancel(); spare.empty(); deck.player.volume = duck } }
     private fun replanIfFading() { finishFade() }
 
     /** Keeps a channel or Endless a few songs ahead. */
@@ -568,41 +645,43 @@ object Playback {
      * Four steps, each only if the one before didn't work: fresh links from the next engine; tonight's repair right
      * now (fix file and newest backup engine); another copy of the same song; then say why and move on.
      */
-    private fun trouble(e: Throwable, at: Long, play: Boolean = true) {
+    private fun trouble(e: Throwable, at: Long) {
         val it = _now.value.item ?: return; val t = it.track; val sid = session
+        wantAt = at
+        if (dozing) { sleepNow(); return }
         stage++; mending = true
         val id = Core.library.value.swaps[t.id]?.id ?: t.id
         // The first refusal is nearly always just links that have grown old (a song paused overnight), so it doesn't count against the engine.
         val stale = stage == 1 && generateSequence(e) { x -> x.cause }.any { x -> (x as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode in setOf(403, 410) }
         if (deck.engine.isNotBlank() && deck.engine != "ahead" && !stale) Core.chain.failed(deck.engine, e.message ?: "Didn't play")
         Core.chain.invalidate(id); if (deck.playingId.isNotBlank()) Core.chain.invalidate(deck.playingId)
-        Ahead.drop(t.id); videoIds.remove(t.id)
+        Ahead.drop(t.id); videoIds.remove(t.id); videoIds.remove("kid:" + t.id)
         dropPlan()
         repairJob?.cancel()
         repairJob = scope.launch {
             if (t.isLocal) { giveUp("This file can't be played. Is the USB drive still plugged in?"); return@launch }
-            if (!Core.online()) { waitingForNet = true; _now.value = _now.value.copy(loading = false, error = NO_NET); return@launch }
+            if (!Core.online()) { waitingForNet = wantPlay; _now.value = _now.value.copy(loading = false, error = if (wantPlay) NO_NET else NO_NET_PAUSED); return@launch }
             _now.value = _now.value.copy(loading = true, error = null, hasVideo = false)
             val gone = GONE.containsMatchIn(generateSequence(e) { x -> x.cause }.mapNotNull { x -> x.message }.joinToString(" "))
             // A song that has been taken down won't come back with a repair: go straight to another copy.
             if (gone && stage < 3) stage = 3
             try {
                 when (stage) {
-                    1 -> load(sid, it, at, play)
-                    2 -> { _now.value = _now.value.copy(note = "Mending this song…"); Core.quickRepair(); if (sid == session) load(sid, it, at, play) }
+                    1 -> load(sid, it, at)
+                    2 -> { _now.value = _now.value.copy(note = "Mending this song…"); Core.quickRepair(); if (sid == session) load(sid, it, at) }
                     3 -> {
                         _now.value = _now.value.copy(note = "Looking for another copy…")
                         val r = withContext(Dispatchers.IO) { runCatching { Core.finder.replacement(t) }.getOrNull() }
                         if (sid != session) return@launch
                         if (r == null || !Core.mayPlay(r)) { if (gone) Core.library.setGone(Gone(t.id)); giveUp(friendly(e)); return@launch }
                         Core.library.swap(t.id, r); if (gone) Core.library.setGone(Gone(t.id, r))
-                        load(sid, it, 0, play)
+                        load(sid, it, 0)
                         if (sid == session) say("Playing another copy of this song", 5000)
                     }
                     else -> giveUp(friendly(e))
                 }
                 if (sid == session && _now.value.note?.endsWith("…") == true) _now.value = _now.value.copy(note = null)
-            } catch (c: CancellationException) { throw c } catch (x: Throwable) { if (sid == session) scope.launch { trouble(x, at, play) } }
+            } catch (c: CancellationException) { throw c } catch (x: Throwable) { if (sid == session) scope.launch { trouble(x, at) } }
         }
     }
 
@@ -616,7 +695,7 @@ object Playback {
      * Returns false when there's nothing left to change, and the usual mending takes over.
      */
     private fun codecTrouble(): Boolean {
-        val it = _now.value.item ?: return false; val sid = session; val at = deck.player.currentPosition; val play = deck.player.playWhenReady
+        val it = _now.value.item ?: return false; val sid = session; val at = deck.player.currentPosition
         if (it.track.isLocal) return false
         val video = _now.value.look == Look.VIDEO && holdsVideo
         if (video) { if (liveKind.isBlank() || !badKinds.add(liveKind)) return false }
@@ -630,9 +709,9 @@ object Playback {
                 val s = resolve(it.track, _now.value.look == Look.VIDEO)
                 if (sid != session) return@launch
                 if (_now.value.look == Look.VIDEO && !s.video) { say("This TV can't show this video, so here's the sound", 5000); _now.value = _now.value.copy(look = Look.COVER) }
-                put(deck, s, it.uid, at, play)
+                put(deck, s, it.uid, at, wantPlay)
                 _now.value = _now.value.copy(hasVideo = s.video && _now.value.look == Look.VIDEO, videoHeight = s.height)
-            } catch (c: CancellationException) { throw c } catch (e: Throwable) { if (sid == session) scope.launch { trouble(e, at, play) } }
+            } catch (c: CancellationException) { throw c } catch (e: Throwable) { if (sid == session) scope.launch { trouble(e, at) } }
         }
         return true
     }
@@ -642,16 +721,17 @@ object Playback {
         _now.value = _now.value.copy(loading = false, error = why, note = null); refreshActive()
         val sid = session
         // One bad song is skipped; three in a row means something bigger, so stop and say so.
-        if (fails < 3 && following() != null) { delay(5000); if (sid == session && _now.value.error != null) { val f = fails; following(true)?.let { begin(it) }; fails = f } }
+        if (fails < 3 && following() != null) { delay(5000); if (sid == session && wantPlay && !dozing && _now.value.error != null) { val f = fails; following(true)?.let { begin(it) }; fails = f } }
     }
 
     fun retry() {
         val n = _now.value
         if (n.track == null) { n.station?.let { playStation(it) }; return }
-        fails = 0; Core.chain.invalidate(n.track!!.id); begin(n.index, position().takeIf { deck.uid == n.item?.uid } ?: 0)
+        fails = 0; Core.chain.invalidate(n.track!!.id); begin(n.index, place())
     }
 
     const val NO_NET = "No internet connection. Music TV carries on by itself when it's back."
+    const val NO_NET_PAUSED = "No internet connection. Press Play when it's back."
     const val BLOCKED = "The video site is blocking this internet connection. If a VPN is on, turn it off or leave Music TV out of it in the VPN's settings."
     private val AGE = Regex("""\b(age[- ]?(restricted|gate|verification|limit)|confirm your age|inappropriate for some users)\b""", RegexOption.IGNORE_CASE)
     private val GONE = Regex("""\b(video unavailable|private video|video is private|no longer available|has been removed|been terminated|isn't available|is not available|ContentNotAvailable)\b""", RegexOption.IGNORE_CASE)
@@ -683,7 +763,11 @@ object Playback {
             refreshActive()
         }
         override fun onIsPlayingChanged(isPlaying: Boolean) { if (d === deck) { refreshActive(); if (isPlaying) ensureService() } }
-        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { if (d === deck) refreshActive() }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (d !== deck) return
+            if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY) wantPlay = false       // the soundbar or TV went off
+            refreshActive()
+        }
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (d !== deck || reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || plan != Plan.APPENDED) return
             val uid = planUid
@@ -695,22 +779,26 @@ object Playback {
         }
         override fun onPlayerError(error: PlaybackException) {
             if (d !== deck) { d.empty(); plan = Plan.NONE; return }     // the song being readied failed: it's mended when its turn comes
+            if (dozing) { sleepNow(); return }
             // The joined-on next song failed while loading, not this one: carry on from it.
             if (plan == Plan.APPENDED && d.player.currentMediaItemIndex == 0 && length() > 0 && length() - position() < 1500) { val u = planUid; dropPlan(); _now.value.queue.indexOfFirst { it.uid == u }.takeIf { it >= 0 }?.let { begin(it) }; return }
             if (isDecoderFault(error, error.errorCode) && codecTrouble()) return
-            trouble(error.cause ?: error, d.player.currentPosition, d.player.playWhenReady)
+            trouble(error.cause ?: error, d.player.currentPosition)
         }
         override fun onPositionDiscontinuity(o: Player.PositionInfo, n: Player.PositionInfo, reason: Int) { if (reason == Player.DISCONTINUITY_REASON_SEEK && d === deck) settle() }
     }
 
     private fun ended() {
         remember()
-        if (_now.value.sleepEnd) { _now.value = _now.value.copy(sleepEnd = false); deck.player.pause(); return }
+        if (dozing) { sleepNow(); return }
+        if (_now.value.sleepEnd) { _now.value = _now.value.copy(sleepEnd = false); wantPlay = false; deck.player.pause(); return }
         val i = following()
         if (i != null) begin(i)
-        else if (_now.value.station != null || (Core.settings.value.endless && Core.kids == null && _now.value.track?.isLocal == false)) next()
-        else { deck.player.pause(); deck.player.seekTo(0) }
+        else if (growing()) next()
+        else { wantPlay = false; deck.player.pause(); deck.player.seekTo(0); finished = true }
     }
+    /** More songs can be found when this list runs out: a channel, or Endless. */
+    private fun growing() = _now.value.station != null || (Core.settings.value.endless && Core.kids == null && _now.value.track?.isLocal == false)
 
     private fun refreshActive() { active.value = deck.player.isPlaying || (deck.player.playWhenReady && (deck.player.playbackState == Player.STATE_BUFFERING || _now.value.loading)) }
 
@@ -735,8 +823,11 @@ object Playback {
                 val sec = pos / 1000.0
                 s.parts.firstOrNull { sec >= it.start && sec < it.end - 0.4 && "${t.id}:${it.start}" !in ignored }?.let { seg ->
                     ignored += "${t.id}:${seg.start}"
-                    if (len > 0 && seg.end * 1000 > len - 2500) { if (following() != null || s.station != null || Core.settings.value.endless) next() } else p.seekTo((seg.end * 1000).toLong())
-                    say("Skipped the part that isn't music", 3000)
+                    val skipped = if (len > 0 && seg.end * 1000 > len - 2500) {
+                        // The rest of the upload isn't music, so the song is over, exactly as if it had run out: Repeat one and "After this song" still hold.
+                        val on = following() != null || growing(); if (on || s.sleepEnd || dozing) ended(); on && !s.sleepEnd && !dozing
+                    } else { p.seekTo((seg.end * 1000).toLong()); true }
+                    if (skipped) say("Skipped the part that isn't music", 3000)
                 }
                 s.parts.lastOrNull { len > 0 && it.end * 1000 > len - 2500 }?.let { end = (it.start * 1000).toLong() }
             }
@@ -762,9 +853,12 @@ object Playback {
     fun sleepAtEnd() { _now.value = _now.value.copy(sleepAt = 0, sleepEnd = true); dropPlan() }
     private fun fadeToSleep() {
         _now.value = _now.value.copy(sleepAt = 0)
-        finishFade(); val d = deck
-        fadeJob = scope.launch { for (i in 100 downTo 0) { d.player.volume = i / 100f * duck; delay(120) }; d.player.pause(); d.player.volume = duck; keep(now = true) }
+        if (dozing || !wantPlay) return
+        finishFade(); val d = deck; dozing = true
+        fadeJob = scope.launch { for (i in 100 downTo 0) { d.player.volume = i / 100f * duck; delay(120) }; sleepNow() }
     }
+    /** The music stops for the night, whether the fade got to its end or the song did first. */
+    private fun sleepNow() { dozing = false; wantPlay = false; waitingForNet = false; pausedByOther = false; deck.player.pause(); val f = fadeJob; fadeJob = null; f?.cancel(); deck.player.volume = duck; _now.value = _now.value.copy(sleepEnd = false, loading = false); dropPlan(); keep(now = true); refreshActive() }
 
     // ------------------------------------------------------------------ remembering the place
     private var keptAt = 0L
@@ -773,8 +867,8 @@ object Playback {
         if (!now && ticks() - keptAt < 3000) return
         keptAt = ticks()
         val from = (n.index - 5).coerceAtLeast(0)
-        val pos = if (deck.uid == n.item?.uid) deck.player.currentPosition else 0
-        Core.library.update { it.copy(resume = Resume(n.queue.subList(from, minOf(n.queue.size, n.index + 150)), n.index - from, pos, n.from, n.station?.id ?: "", System.currentTimeMillis())) }
+        // Until the song has loaded its place is where it's going to start from, not the beginning.
+        Core.library.setResume(Resume(n.queue.subList(from, minOf(n.queue.size, n.index + 150)).toList(), n.index - from, place(), n.from, n.station?.id ?: "", System.currentTimeMillis()))
     }
 
     // ------------------------------------------------------------------ sharing the speakers with other apps
@@ -789,9 +883,10 @@ object Playback {
     private fun focusChanged(c: Int) {
         when (c) {
             AudioManager.AUDIOFOCUS_LOSS -> { hasFocus = false; pausedByOther = false; pause() }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> { pausedByOther = deck.player.playWhenReady; pause() }
+            // Kept until the other app has finished, unless somebody presses Pause meanwhile or the music was fading out for the night.
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> { val on = (wantPlay || pausedByOther) && !dozing; pause(); hasFocus = false; pausedByOther = on }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> { duck = 0.25f; if (fadeJob?.isActive != true) deck.player.volume = duck }
-            AudioManager.AUDIOFOCUS_GAIN -> { hasFocus = true; duck = 1f; if (fadeJob?.isActive != true) deck.player.volume = 1f; if (pausedByOther) { pausedByOther = false; deck.player.play() } }
+            AudioManager.AUDIOFOCUS_GAIN -> { hasFocus = true; duck = 1f; if (fadeJob?.isActive != true) deck.player.volume = 1f; if (pausedByOther) { pausedByOther = false; wantPlay = true; deck.player.play() } }
         }
     }
 
@@ -833,7 +928,7 @@ object Playback {
         scope.launch {
             val s = runCatching { resolve(t, true) }.getOrNull() ?: return@launch
             if (sid != session || _now.value.look != Look.VIDEO) return@launch
-            put(deck, s, uid, deck.player.currentPosition, deck.player.playWhenReady)
+            put(deck, s, uid, deck.player.currentPosition, wantPlay)
             _now.value = _now.value.copy(videoHeight = s.height)
         }
     }

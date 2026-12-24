@@ -157,4 +157,83 @@ class PartsTest {
         for (i in 0..9) { val b = android.graphics.BitmapFactory.decodeStream(javaClass.classLoader!!.getResourceAsStream("pics/c$i.jpg")); val t = tonesOf(b); assertTrue(contrast(white, t.deep) >= 10f); assertTrue("c$i ${contrast(white, t.deep2)}", contrast(white, t.deep2) >= 6f); assertTrue(contrast(t.a, t.deep) >= 4.5f) }
     }
     @Test fun settingsSurviveAnOlderOrNewerFile() { val j = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; coerceInputValues = true }; val s = j.decodeFromString(Settings.serializer(), """{"crossfade":6,"darkTheme":"NOT_A_THEME","future":1}"""); assertEquals(6, s.crossfade); assertEquals(AppTheme.STAGE, s.darkTheme); assertNotNull(s.eq) }
+
+    // ------------------------------------------------------------------ the phone page under pressure
+    /** Several requests at once, answered while the TV's own thread keeps turning. */
+    private fun together(n: Int, f: (Int) -> Pair<String, Pair<String, String?>>): List<Int> {
+        val l = (0 until n).map { i -> val (path, r) = f(i); back.submit(Callable { web.newCall(Request.Builder().url("http://127.0.0.1:${LinkServer.port()}$path").header("Cookie", r.first).apply { r.second?.let { post(it.toRequestBody("application/json".toMediaType())) } }.build()).execute().use { it.code } }) }
+        Thread.sleep(500); while (l.any { !it.isDone }) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); Thread.sleep(3) }; return l.map { it.get() }
+    }
+    @Test fun silentPhonesDontHoldUpTheRest() {
+        LinkServer.start(app); val key = ask("/?p=" + LinkServer.pairCode()).third; val idle = (1..40).map { java.net.Socket("127.0.0.1", LinkServer.port()) }; Thread.sleep(200)
+        val t = System.currentTimeMillis(); assertEquals(200, ask("/api/state", key).first); val took = System.currentTimeMillis() - t; assertTrue("Took $took ms with 40 silent connections", took < 1500)
+        Thread.sleep(2300); assertEquals("And they're let go", -1, idle[0].apply { soTimeout = 1500 }.getInputStream().read()); idle.forEach { it.close() }
+    }
+    @Test fun aPhoneIsForgottenAfterThirtyDays() {
+        LinkServer.start(app); val (_, _, key) = ask("/?p=" + LinkServer.pairCode()); val d = LinkDevices.list.value[0]; val day = 86_400_000L; val now = System.currentTimeMillis()
+        fun aged(added: Long, seen: Long) { LinkDevices.clear(); LinkDevices.add(d.copy(addedAt = now - added * day, lastSeen = if (seen < 0) 0 else now - seen * day)) }
+        aged(29, -1); assertEquals(200, ask("/api/state", key).first); assertTrue("Using it starts the 30 days again", LinkDevices.list.value[0].lastSeen >= now)
+        aged(400, 3); assertEquals("Used three days ago", 200, ask("/", key).first); aged(400, 31); assertEquals(401, ask("/api/state", key).first); assertTrue("And it's off the list", LinkDevices.list.value.isEmpty())
+        aged(31, -1); assertEquals(401, ask("/", key).first)
+    }
+    @Test fun aPhonesButtonsStopWithTheRest() {
+        LinkServer.start(app); val key = ask("/?p=" + LinkServer.pairCode()).third; Playback.preview(Now(queue = Queues.make(Seed.songs), index = 2)); val next = """{"key":"next"}"""
+        Core.lock(); assertEquals("Locked", 409, ask("/api/key", key, next).first); Core.unlock(); Core.profiles.add(Profile("two", "Sam")); Core.switchProfile("two"); assertEquals("Somebody else's turn", 409, ask("/api/key", key, next).first); assertEquals(2, Playback.now.value.index)
+        Core.switchProfile("main"); assertEquals(200, ask("/api/key", key, next).first)
+    }
+    @Test fun onlyGuestsWakeTheScreen() {
+        LinkServer.start(app); Party.start(); uk.jj.musictv.core.Idle.dim = true; assertEquals(401, ask("/g/add", "", """{"id":"x"}""").first); assertTrue("A stranger can't", uk.jj.musictv.core.Idle.dim)
+        val g = ask("/party?c=${Party.code}").third; ask("/g/vote", g, """{"uid":"1"}"""); assertFalse("A guest can", uk.jj.musictv.core.Idle.dim)
+    }
+    @Test fun quickTapsDontBeatTheLimit() {
+        Playback.preview(Now(queue = Queues.make(Seed.songs.take(1)), index = 0)); LinkServer.start(app); Party.start(); val g = ask("/party?c=${Party.code}").third; Core.settings.update { it.copy(guestLimit = 2) }
+        LinkServer::class.java.getDeclaredMethod("learn", List::class.java).apply { isAccessible = true }.invoke(LinkServer, Seed.songs)
+        val codes = together(6) { "/g/add" to (g to """{"id":"${Seed.songs[it + 3].id}"}""") }; assertEquals("$codes", 2, codes.count { it == 200 }); assertEquals(4, codes.count { it == 403 }); assertEquals(2, Playback.now.value.upcoming.count { it.guest.isNotEmpty() })
+    }
+
+    // ------------------------------------------------------------------ backups
+    @Test fun aNewTvTakesOnTheOldOnesSettings() {
+        Core.settings.update { it.copy(darkTheme = AppTheme.OCEAN, crossfade = 6, parentPinHash = Pin.hash("1234"), parentCodeHash = "x") }; Core.profiles.update("main") { it.copy(name = "Jon", colour = 3, pinCodeHash = "y") }; val text = Backup.make(); assertFalse("No recovery codes either", text.contains("\"x\"") || text.contains("\"y\"")); val b = Backup.read(text)
+        fun fresh() { Core.settings.replace(Settings(parentPinHash = Pin.hash("9999"))); Core.profiles.replaceAll(listOf(Profile("main", "Me"))); Core.library.replaceAll(LibraryData()) }
+        fresh(); Backup.restore(b); assertEquals("Only songs unless asked", AppTheme.STAGE, Core.settings.value.darkTheme); assertEquals("The new TV's empty profile takes the name", "Jon", Core.profiles.current.name); assertEquals(3, Core.profiles.current.colour)
+        fresh(); assertTrue(Backup.restore(b, settings = true).endsWith("and your settings.")); assertEquals(AppTheme.OCEAN, Core.settings.value.darkTheme); assertEquals(6, Core.settings.value.crossfade); assertEquals("This TV's own PIN stays", Pin.hash("9999"), Core.settings.value.parentPinHash)
+        fresh(); Core.library.save(Seed.songs[0]); Backup.restore(b); assertEquals("A profile that's in use keeps its name", "Me", Core.profiles.current.name)
+    }
+    @Test fun backupsYouMakeAreNeverTidiedAway() {
+        val dir = java.io.File(app.getExternalFilesDir(null), "Backups").apply { deleteRecursively(); mkdirs() }; val mine = (1..6).map { "Music TV backup 2026-01-0$it 10-00.json" }; val auto = (1..6).map { "Music TV backup 2026-02-0$it 03-00 weekly.json" }; (mine + auto).forEach { java.io.File(dir, it).writeText("{}") }
+        Backup.rotate(app, 4); val left = dir.list()!!.toList(); assertTrue(left.containsAll(mine)); assertEquals(auto.takeLast(4), left.filter { "weekly" in it }.sorted()); assertTrue(Backup.isWeekly("Music TV backup 2026-02-01 03-00 weekly (2).json")); dir.deleteRecursively()
+    }
+
+    @Test fun albumSongsGetTheirArtistsBack() {
+        val f = Core.profiles.libraryFile("names-test"); f.parentFile!!.deleteRecursively(); f.parentFile!!.mkdirs(); val lost = Track("a1", "Fate", "941m\u00a0plays", "", "The Album", "MPREx"); val fine = Track("a2", "Salt", "Ida Verne", "UC2")
+        f.writeText(kotlinx.serialization.json.Json { encodeDefaults = true }.encodeToString(LibraryData.serializer(), LibraryData(songs = listOf(lost, fine), playlists = listOf(Playlist("p", "P", listOf(lost))), history = listOf(uk.jj.musictv.data.Play(lost, 1)))))
+        val lib = uk.jj.musictv.data.Library(app, f); assertEquals(listOf("", "Ida Verne"), lib.value.songs.map { it.artist }); assertEquals(listOf("MPREx"), lib.nameless().map { it.id })
+        lib.nameFrom(listOf(lost.copy(artist = "Taylor Swift", artistId = "UC9"))); assertEquals("Taylor Swift", lib.value.songs[0].artist); assertEquals("UC9", lib.value.playlists[0].tracks[0].artistId); assertEquals("Taylor Swift", lib.value.history[0].track.artist); assertTrue(lib.nameless().isEmpty())
+        for (n in listOf("50 Cent", "10cc", "1000 Plays Band", "Plays")) assertFalse(n, uk.jj.musictv.engine.Names.isCount(n)); lib.close()
+    }
+    @Suppress("UNCHECKED_CAST")
+    @Test fun aClearedCoverIsTakenFromTheSongAgain() {
+        val c = uk.jj.musictv.core.Files; val song = java.io.File(app.filesDir, "a.mp3").apply { writeText("x") }; val uri = android.net.Uri.fromFile(song); val tags = c::class.java.getDeclaredField("tags").apply { isAccessible = true }.get(c) as HashMap<String, Any>
+        val kind = Class.forName("uk.jj.musictv.core.Files\$Tags"); val make = kind.declaredConstructors.first { it.parameterCount == 5 }.apply { isAccessible = true }; val there = java.io.File(app.cacheDir, "kept.jpg").apply { writeText("x") }
+        val read = c::class.java.declaredMethods.first { it.name == "track" }.apply { isAccessible = true }; var opened = 0; val open: (android.media.MediaMetadataRetriever) -> Unit = { opened++ }
+        tags["k|1"] = make.newInstance("T", "A", "B", 9L, android.net.Uri.fromFile(there).toString()); assertEquals("T", (read.invoke(c, uri, "k", 1L, "a", open) as Track).title); assertEquals("Its cover is still there: nothing to read", 0, opened)
+        there.delete(); val t = read.invoke(c, uri, "k", 1L, "a", open) as Track; assertEquals("Read again", 1, opened); assertFalse("No picture that isn't there", t.thumb.isNotBlank() && !java.io.File(android.net.Uri.parse(t.thumb).path!!).exists())
+    }
+
+    // ------------------------------------------------------------------ Kids, by whose page a song is on
+    @Test fun aNameInATitleOpensNothing() {
+        val k = Profile("k", "C", kids = true, okArtists = listOf(Artist("UC2", "Ida Verne")))
+        assertFalse("A stranger's upload", k.approves(uk.jj.musictv.engine.Names.clean(Track("y", "Ida Verne - something else", "RandomUploads99", "UCrandom", video = true)))); assertFalse("No page at all", k.approves(Track("y", "Song", "Ida Verne")))
+        assertTrue(k.approves(Track("y", "Song", "Ida Verne, Somebody", "UC2"))); assertFalse("Explicit only in its title", k.approves(uk.jj.musictv.engine.Names.clean(Track("z", "Rude song (Explicit)", "Ida Verne", "UC2", video = true))))
+        val rude = Track("r", "Rude", "Else", "UC9", explicit = true); val l = k.copy(okLists = listOf(Playlist(name = "Car", tracks = listOf(rude, Track("s", "Sweet", "Else", "UC9"))))); assertFalse("Not by way of a playlist", l.approves(rude)); assertTrue(l.approves(Track("s", "Sweet", "Else", "UC9"))); assertTrue("One by one", l.copy(okSongs = listOf(rude)).approves(rude))
+    }
+
+    @Test fun lightThemesReadAsWellAsDarkOnes() {
+        for (t in AppTheme.entries.filter { !it.dark }) for (a in uk.jj.musictv.data.Accent.entries) {
+            val p = palette(spec(t), uk.jj.musictv.ui.theme.accentOverride(a, false))
+            for ((n, c) in listOf("accent" to p.accent, "second accent" to p.accent2, "warning" to p.warn, "red" to p.danger, "green" to p.ok, "blue" to p.info)) for (bg in listOf(p.bg, p.card, p.cardHi, p.cardTop)) assertTrue("${t.label} ${a.label} $n ${contrast(c, bg)}", contrast(c, bg) >= 4.5f)
+            assertTrue("${t.label} ${a.label} button", contrast(p.onAccent, p.accent) >= 4.5f)
+        }
+        assertEquals("Dark themes are as they were", spec(AppTheme.STAGE).accent, palette(spec(AppTheme.STAGE), null).accent)
+    }
 }

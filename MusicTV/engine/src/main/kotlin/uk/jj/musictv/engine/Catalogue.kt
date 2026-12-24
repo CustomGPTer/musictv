@@ -76,8 +76,10 @@ class Catalogue(private val client: OkHttpClient, @Volatile var country: String 
         val d = post("browse") { put("browseId", id) }
         val head = d.all("musicResponsiveHeaderRenderer").firstOrNull() ?: d.all("musicDetailHeaderRenderer").firstOrNull()
         val title = head?.o("title").text(); val who = head?.o("straplineTextOne").text().ifBlank { head?.o("subtitle").text().split(" • ").getOrElse(1) { "" } }
+        // The rows leave out the artist when it's the album's own, so the name and page come from the top of the album.
+        val whoId = head?.let { h -> (h.o("straplineTextOne").a("runs") + h.o("subtitle").a("runs")).firstNotNullOfOrNull { r -> (r as? JsonObject)?.o("navigationEndpoint")?.o("browseEndpoint")?.s("browseId")?.takeIf { it.startsWith("UC") } } } ?: ""
         val thumb = head?.let { thumbOf(it) } ?: ""
-        val tracks = shelfRows(d).mapNotNull { (row(it) as? Hit.Song)?.t }.map { it.copy(album = title, albumId = id, artist = it.artist.ifBlank { who }, thumb = thumb.ifBlank { it.thumb }) }
+        val tracks = shelfRows(d).mapNotNull { (row(it) as? Hit.Song)?.t }.map { it.copy(album = title, albumId = id, artist = it.artist.ifBlank { who }, artistId = it.artistId.ifBlank { if (it.artist.isBlank() || Names.sameArtist(it.artist, who)) whoId else "" }, thumb = thumb.ifBlank { it.thumb }) }
         if (tracks.isEmpty()) throw EngineException("catalogue", "No songs on that album")
         return TrackList(title, who, thumb, tracks.distinctBy { it.id })
     }
@@ -210,7 +212,7 @@ class Catalogue(private val client: OkHttpClient, @Volatile var country: String 
             Find.SONGS to "EgWKAQIIAWoKEAkQBRAKEAMQBA==", Find.VIDEOS to "EgWKAQIQAWoKEAkQChAFEAMQBA==", Find.ALBUMS to "EgWKAQIYAWoKEAkQChAFEAMQBA==",
             Find.ARTISTS to "EgWKAQIgAWoKEAkQChAFEAMQBA==", Find.PLAYLISTS to "EgeKAQQoAEABagoQAxAEEAoQCRAF",
         )
-        private val COUNT = Regex("(?i)\\d[\\d.,]*\\s*[kmbn]*\\s*(plays?|views?)$")
+        private val COUNT = Regex("(?i)\\d[\\d.,]*[\\s\\u00a0\\u202f]*[kmbn]*[\\s\\u00a0\\u202f]*(plays?|views?)$")
         private val DURATION = Regex("\\d{1,2}(:\\d{2}){1,2}")
         fun seconds(t: String): Long = if (!DURATION.matches(t.trim())) 0 else t.trim().split(':').fold(0L) { a, b -> a * 60 + b.toLong() }
 

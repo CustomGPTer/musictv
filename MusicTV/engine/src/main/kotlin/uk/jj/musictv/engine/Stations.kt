@@ -463,7 +463,7 @@ class Tuner(private val finder: Finder) {
             val fromArtists = st.artists.isNotEmpty() && (st.songs.isEmpty() || rnd.nextInt(3) > 0)
             if (fromArtists) {
                 val a = st.artists[rnd.nextInt(st.artists.size)]
-                val vids = runCatching { finder.artist(a.id, a.name).videos.ifEmpty { finder.songs("${a.name} official video", Find.VIDEOS).filter { Names.sameArtist(it.artist, a.name) } } }.getOrDefault(emptyList())
+                val vids = runCatching { finder.artist(a.id, a.name).videos }.getOrDefault(emptyList())
                 val seen = synchronized(recent) { recent[st.id].orEmpty().toSet() }
                 val pick = vids.filter { t -> t.id !in skip && out.none { it.id == t.id } && t.id !in seen && (t.durationSec == 0L || t.durationSec in 60..900) }.ifEmpty { vids.filter { t -> t.id !in skip && out.none { it.id == t.id } } }.take(15).shuffled(rnd).take(2)
                 pick.forEach { out += it.copy(video = true); synchronized(recent) { remember(st.id, it.id, 40) } }

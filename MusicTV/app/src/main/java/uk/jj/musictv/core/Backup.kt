@@ -34,8 +34,8 @@ object Backup {
 
     fun make(): String {
         val ps = Core.profiles.list.value
-        return json.encodeToString(BackupFile.serializer(), BackupFile("Music TV", BuildConfig.VERSION_NAME, System.currentTimeMillis(), Core.settings.value.copy(parentPinHash = ""),
-            ps.map { it.copy(pinHash = "") }, ps.associate { it.id to Core.libraryFor(it.id).value.copy(history = emptyList(), searches = emptyList(), resume = uk.jj.musictv.data.Resume()) }))
+        return json.encodeToString(BackupFile.serializer(), BackupFile("Music TV", BuildConfig.VERSION_NAME, System.currentTimeMillis(), Core.settings.value.copy(parentPinHash = "", parentCodeHash = ""),
+            ps.map { it.copy(pinHash = "", pinCodeHash = "") }, ps.associate { it.id to Core.libraryFor(it.id).value.copy(history = emptyList(), searches = emptyList(), resume = uk.jj.musictv.data.Resume()) }))
     }
 
     fun name() = "Music TV backup ${SimpleDateFormat("yyyy-MM-dd HH-mm", Locale.UK).format(Date())}.json"
@@ -49,10 +49,18 @@ object Backup {
 
     fun summary(b: BackupFile): String = b.profiles.joinToString("\n") { p -> val d = b.libraries[p.id]; "${p.name}: ${d?.songs?.size ?: 0} songs, ${d?.playlists?.size ?: 0} playlists, ${d?.artists?.size ?: 0} artists" }
 
-    /** Adds everything in [b] to what's here; nothing on the TV is lost. If any part can't be saved, it is all put back. */
-    fun restore(b: BackupFile): String {
+    /** The profile a new TV starts with, never renamed, recoloured or given a song: it takes on the one in the backup. */
+    private fun untouched(p: Profile): Boolean = p.name == "Me" && p.colour == 0 && p.icon == 0 && !p.kids && !p.locked &&
+        Core.libraryFor(p.id).value.let { it.songs.isEmpty() && it.playlists.isEmpty() && it.artists.isEmpty() && it.albums.isEmpty() && it.stations.isEmpty() }
+
+    /**
+     * Adds everything in [b] to what's here; nothing on the TV is lost. If any part can't be saved, it is all put back.
+     * [settings] brings the backup's settings too, all but what belongs to this TV: its PIN and whether phones may connect.
+     */
+    fun restore(b: BackupFile, settings: Boolean = false): String {
         val before = Core.profiles.list.value; val done = ArrayList<Pair<Library, LibraryData>>()
-        val list = before + b.profiles.filter { p -> before.none { it.id == p.id } }.map { it.copy(pinHash = "") }
+        val list = before.map { mine -> b.profiles.firstOrNull { it.id == mine.id }?.takeIf { untouched(mine) }?.copy(pinHash = "", pinCodeHash = "") ?: mine } +
+            b.profiles.filter { p -> before.none { it.id == p.id } }.map { it.copy(pinHash = "", pinCodeHash = "") }
         if (!Core.profiles.replaceAll(list)) return "Nothing was changed: the TV couldn't save the profiles."
         var songs = 0; var lists = 0
         for (p in b.profiles) {
@@ -61,22 +69,30 @@ object Backup {
             if (!lib.flushNow()) { lib.replaceAll(old); done.forEach { (x, o) -> x.replaceAll(o) }; Core.profiles.replaceAll(before); return "Nothing was changed: the TV's storage is full." }
             done += lib to old
         }
-        return "Restored: $songs songs and $lists playlists added."
+        val s = b.settings.takeIf { settings } ?: return "Restored: $songs songs and $lists playlists added."
+        val region = Core.settings.value.region
+        Core.settings.update { now -> s.copy(parentPinHash = now.parentPinHash, parentCodeHash = now.parentCodeHash, linkEnabled = now.linkEnabled, voiceNoticeShown = now.voiceNoticeShown, onboarded = now.onboarded, tipsShown = now.tipsShown) }
+        if (s.region != region) Core.setRegion(s.region)
+        return "Restored: $songs songs and $lists playlists added, and your settings."
     }
 
     private fun folder(c: Context) = File(c.getExternalFilesDir(null) ?: c.filesDir, "Backups").apply { mkdirs() }
 
+    private const val WEEKLY = " weekly"
+    /** Only the weekly ones are ever tidied away; one you made yourself stays until you delete it. */
+    internal fun isWeekly(name: String) = name.removeSuffix(".json").replace(Regex(" \\(\\d+\\)$"), "").endsWith(WEEKLY)
+
     /** Saves to Documents › Music TV (Android 10 and later) or Music TV's own folder. Returns where, in words. */
-    fun save(c: Context): String {
-        val text = make()
+    fun save(c: Context, weekly: Boolean = false): String {
+        val text = make(); val name = if (weekly) name().removeSuffix(".json") + WEEKLY + ".json" else name()
         if (Build.VERSION.SDK_INT >= 29) {
-            val v = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name()); put(MediaStore.MediaColumns.MIME_TYPE, "application/json"); put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOCUMENTS + "/Music TV") }
+            val v = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name); put(MediaStore.MediaColumns.MIME_TYPE, "application/json"); put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOCUMENTS + "/Music TV") }
             val u = c.contentResolver.insert(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), v)
             if (u != null) {
                 try { c.contentResolver.openOutputStream(u, "wt")!!.use { it.write(text.toByteArray()) }; return "Documents › Music TV" } catch (t: Throwable) { runCatching { c.contentResolver.delete(u, null, null) } }
             }
         }
-        File(folder(c), name()).writeText(text)
+        File(folder(c), name).writeText(text)
         return "Music TV's own folder on this TV"
     }
 
@@ -98,8 +114,9 @@ object Backup {
         return out
     }
 
+    /** Keeps the last [keep] weekly backups. */
     fun rotate(c: Context, keep: Int) {
-        ours(c).drop(keep).forEach { (_, u) -> runCatching { c.contentResolver.delete(u, null, null) } }
-        folder(c).listFiles()?.sortedByDescending { it.name }?.drop(keep)?.forEach { it.delete() }
+        ours(c).filter { isWeekly(it.first) }.drop(keep).forEach { (_, u) -> runCatching { c.contentResolver.delete(u, null, null) } }
+        folder(c).listFiles()?.filter { isWeekly(it.name) }?.sortedByDescending { it.name }?.drop(keep)?.forEach { it.delete() }
     }
 }

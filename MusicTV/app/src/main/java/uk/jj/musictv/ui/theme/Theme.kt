@@ -102,16 +102,19 @@ val LocalPalette = staticCompositionLocalOf { palette(spec(AppTheme.STAGE), null
 val LocalLightMotion = staticCompositionLocalOf { false }
 
 fun palette(s: Spec, accentOver: Color?): Palette {
-    val a = accentOver ?: s.accent
+    // On the light themes these colours are used for words as well as buttons, so each is deepened just enough to read on every surface.
+    val on = listOf(s.bg, s.surface, s.surfaceHi, s.surfaceTop)
+    fun words(c: Color): Color { if (s.dark) return c; var x = c; var i = 0; while (i++ < 60 && on.any { contrast(x, it) < 4.6f }) x = Color(x.red * 0.97f, x.green * 0.97f, x.blue * 0.97f); return x }
+    val a = words(accentOver ?: s.accent)
     // Whichever of dark or white text reads better on the accent, by measured contrast (WCAG relative luminance).
     val dark = Color(0xFF061412)
     val onA = if (contrast(a, dark) >= contrast(a, Color.White)) dark else Color.White
     return Palette(
-        accent = a, accent2 = s.accent2,
-        danger = if (s.dark) Color(0xFFFF5D73) else Color(0xFFD8334A),
-        warn = if (s.dark) Color(0xFFFFB547) else Color(0xFFC77A00),
-        ok = if (s.dark) Color(0xFF34D399) else Color(0xFF0E9F6E),
-        info = if (s.dark) Color(0xFF5AA9FF) else Color(0xFF2B6FD6),
+        accent = a, accent2 = words(s.accent2),
+        danger = if (s.dark) Color(0xFFFF5D73) else words(Color(0xFFD8334A)),
+        warn = if (s.dark) Color(0xFFFFB547) else words(Color(0xFFC77A00)),
+        ok = if (s.dark) Color(0xFF34D399) else words(Color(0xFF0E9F6E)),
+        info = if (s.dark) Color(0xFF5AA9FF) else words(Color(0xFF2B6FD6)),
         bg = s.bg, bg2 = s.bg2, card = s.surface, cardHi = s.surfaceHi, cardTop = s.surfaceTop,
         text = s.text, muted = s.textDim, outline = s.outline, isDark = s.dark,
         glow = a.copy(alpha = if (s.dark) 0.45f else 0.3f), onAccent = onA,
@@ -146,8 +149,11 @@ fun tvType(k: Float): Typography = TvType.let { t ->
 }
 
 /** Viewing comfort choices that change how focus and cards look. */
-data class Comfort(val strongFocus: Boolean = false, val stillCards: Boolean = false, val bigCards: Boolean = false)
+data class Comfort(val strongFocus: Boolean = false, val stillCards: Boolean = false, val bigCards: Boolean = false, val text: Float = 1f)
 val LocalComfort = staticCompositionLocalOf { Comfort() }
+
+/** A size of its own (not one of the theme's), still following the viewer's Text size. */
+@Composable fun sized(n: Float) = (n * LocalComfort.current.text).sp
 
 /** The display face: wide, rounded letters like a music channel's own titles. Used for names of places, never for small text. */
 val Marquee = FontFamily(androidx.compose.ui.text.font.Font(uk.jj.musictv.R.font.unbounded_500, FontWeight.Medium), androidx.compose.ui.text.font.Font(uk.jj.musictv.R.font.unbounded_800, FontWeight.ExtraBold))
@@ -201,7 +207,7 @@ fun MusicTheme(s: Settings, lightMotion: Boolean = false, content: @Composable (
     val accent by animateColorAsState(target.accent, tween(dur), label = "accent")
     val p = target.copy(bg = bg, bg2 = bg2, card = card, cardHi = cardHi, cardTop = cardTop, text = text, muted = muted, accent = accent,
         glow = accent.copy(alpha = target.glow.alpha))
-    val comfort = Comfort(s.strongFocus, s.stillCards, s.bigCards)
+    val comfort = Comfort(s.strongFocus, s.stillCards, s.bigCards, s.textSize.scale)
     CompositionLocalProvider(LocalPalette provides p, LocalLightMotion provides lightMotion, LocalComfort provides comfort) {
         MaterialTheme(colorScheme = scheme(p), typography = tvType(s.textSize.scale), shapes = TvShapes) {
             CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides p.text, content = content)

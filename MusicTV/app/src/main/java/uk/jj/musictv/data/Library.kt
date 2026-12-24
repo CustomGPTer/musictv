@@ -44,6 +44,7 @@ import java.util.UUID
     val albums: List<Album> = emptyList(),
     val stations: List<Station> = emptyList(),
     val history: List<Play> = emptyList(),
+    /** Kept in its own small file while the app runs (see [Library.resume]); here for older files and for changes. */
     val resume: Resume = Resume(),
     /** Contexts opened lately (a playlist, a channel, an album), newest first, as "kind:id". */
     val searches: List<String> = emptyList(),
@@ -68,29 +69,68 @@ import java.util.UUID
 class Library(private val context: Context, private val file: File) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val _data = MutableStateFlow(SafeFile.read(file) { json.decodeFromString(LibraryData.serializer(), it) } ?: LibraryData())
-    val data: StateFlow<LibraryData> = _data
-    val value get() = _data.value
+    /** What was playing and how far in, in two small files: the place changes every few seconds, the rest of the library doesn't. */
+    private val resumeFile = File(file.parentFile, "resume.json"); private val placeFile = File(file.parentFile, "place.json")
+    private val _data: MutableStateFlow<LibraryData>
+    private val _resume: MutableStateFlow<Resume>
+    /** Everything but the place in the song, which has a flow of its own so screens aren't redrawn for it. */
+    val data: StateFlow<LibraryData> get() = _data
+    val resume: StateFlow<Resume> get() = _resume
+    /** The whole library as it stands, the place in the song included. */
+    val value: LibraryData get() = _data.value.copy(resume = _resume.value)
+    /** One for changes (never held for long), one for writing files. */
+    private val changing = Any(); private val saving = Any()
     /** Set when the profile is deleted: nothing is written any more. */
     @Volatile private var closed = false
     /** False after a save failed (full storage, missing folder); the next good save sets it back. */
     @Volatile var lastSaveOk = true; private set
 
-    init { _data.drop(1).debounce(500).onEach { save(it) }.launchIn(scope) }
+    init {
+        val d = (SafeFile.read(file) { json.decodeFromString(LibraryData.serializer(), it) } ?: LibraryData()).let { l -> if (l.everySong().any { Names.isCount(it.artist) }) l.named { if (Names.isCount(it.artist)) it.copy(artist = "", artistId = "") else it } else l }
+        val r = (if (resumeFile.exists() || File(resumeFile.path + ".bak").exists()) SafeFile.read(resumeFile) { json.decodeFromString(Resume.serializer(), it) } else null) ?: d.resume
+        val at = SafeFile.read(placeFile) { json.decodeFromString(Place.serializer(), it) }
+        _data = MutableStateFlow(d.copy(resume = Resume()))
+        _resume = MutableStateFlow(if (at != null && at.index == r.index && at.id == r.queue.getOrNull(r.index)?.track?.id) r.copy(positionMs = at.positionMs, at = at.at) else r)
+        _data.drop(1).debounce(500).onEach { save(it) }.launchIn(scope)
+        _resume.drop(1).debounce(400).onEach { savePlace(it) }.launchIn(scope)
+        // From a version that kept it with everything else: moved across straight away.
+        if (d.resume.queue.isNotEmpty() && !resumeFile.exists()) scope.launch { savePlace(_resume.value) }
+    }
+
+    @Serializable private data class Place(val index: Int, val id: String, val positionMs: Long, val at: Long)
+    private var savedResume: Resume? = null
+
+    /** The list is written only when it changes; how far into the song is a line of its own. */
+    private fun savePlace(r: Resume): Boolean = synchronized(saving) {
+        if (closed) return false
+        val was = savedResume; var ok = true
+        if (was == null || was.queue != r.queue || was.index != r.index || was.from != r.from || was.stationId != r.stationId) { ok = SafeFile.write(resumeFile, json.encodeToString(Resume.serializer(), r)); savedResume = r.takeIf { ok } }
+        ok && SafeFile.write(placeFile, json.encodeToString(Place.serializer(), Place(r.index, r.queue.getOrNull(r.index)?.track?.id ?: "", r.positionMs, r.at)))
+    }
 
     /** Checked, atomic save: a failed write leaves the last good file in place and never throws. */
-    @Synchronized private fun save(d: LibraryData): Boolean {
+    private fun save(d: LibraryData): Boolean = synchronized(saving) {
         if (closed) return false
-        lastSaveOk = SafeFile.write(file, json.encodeToString(LibraryData.serializer(), d))
-        return lastSaveOk
+        lastSaveOk = SafeFile.write(file, json.encodeToString(LibraryData.serializer(), d.copy(resume = Resume())))
+        lastSaveOk
     }
 
     /** Saves straight away on the calling thread. Call from a background thread. */
-    fun flushNow(): Boolean = save(_data.value)
-    fun flushAsync() { scope.launch { save(_data.value) } }
+    fun flushNow(): Boolean = save(_data.value) && savePlace(_resume.value)
+    fun flushAsync() { scope.launch { flushNow() } }
     /** Stops all saving; used when the profile is deleted. */
     fun close() { closed = true; scope.cancel() }
-    fun update(f: (LibraryData) -> LibraryData) { synchronized(this) { _data.value = f(_data.value) } }
+    fun update(f: (LibraryData) -> LibraryData) { synchronized(changing) { set(f(value)) } }
+    private fun set(d: LibraryData) { if (d.resume !== _resume.value) _resume.value = d.resume; _data.value = d.copy(resume = Resume()) }
+    /** Where the music has got to. */
+    fun setResume(r: Resume) { synchronized(changing) { _resume.value = r } }
+
+    // ---- songs whose artist was never kept ----
+    private fun LibraryData.everySong() = songs + playlists.flatMap { it.tracks } + history.map { it.track } + resume.queue.map { it.track }
+    private fun LibraryData.named(f: (Track) -> Track) = copy(songs = songs.map(f), playlists = playlists.map { it.copy(tracks = it.tracks.map(f)) }, history = history.map { it.copy(track = f(it.track)) }, resume = resume.copy(queue = resume.queue.map { it.copy(track = f(it.track)) }))
+    /** Albums that can say who sings the songs kept without a name. */
+    fun nameless(): List<Album> = value.everySong().filter { !it.isLocal && it.artist.isBlank() && it.albumId.isNotBlank() }.distinctBy { it.albumId }.map { Album(it.albumId, it.album) }
+    fun nameFrom(album: List<Track>) { val by = album.associateBy { it.id }; update { d -> d.named { t -> val n = by[t.id]; if (t.artist.isBlank() && n != null) t.copy(artist = n.artist, artistId = n.artistId) else t } } }
 
     // ---- saved songs ----
     fun isSaved(id: String) = value.songs.any { it.id == id }
@@ -177,5 +217,5 @@ class Library(private val context: Context, private val file: File) {
     }
 
     /** Replaces everything and saves at once. Returns false (and keeps the old data) if it couldn't be saved. */
-    @Synchronized fun replaceAll(d: LibraryData): Boolean { if (!save(d)) return false; _data.value = d; return true }
+    fun replaceAll(d: LibraryData): Boolean { if (!save(d)) return false; synchronized(changing) { set(d) }; return true }
 }

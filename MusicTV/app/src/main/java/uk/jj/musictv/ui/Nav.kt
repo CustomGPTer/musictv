@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
+import uk.jj.musictv.core.Core
 import uk.jj.musictv.engine.Album
 import uk.jj.musictv.engine.Artist
 import uk.jj.musictv.engine.ListRef
@@ -85,16 +86,21 @@ object Overlays {
     var pin by mutableStateOf<PinAsk?>(null)
     var qr by mutableStateOf<QrAsk?>(null)
 
-    fun show(p: PanelSpec) { panel = p }
+    /** Nothing opens over a locked profile but the PIN pad itself. */
+    fun show(p: PanelSpec) { if (Core.unlocked) panel = p }
+    /** Shuts everything at once: the profile has been locked, or somebody else is taking over. */
+    fun clear() { panel = null; keyboard = null; pin = null; qr = null; LinkInput.text.value = null }
     fun close() { panel = null }
     fun toast(text: String) { toast = text to System.currentTimeMillis() }
-    fun ask(title: String, initial: String = "", hint: String = "", onDone: (String) -> Unit) { keyboard = KeyboardAsk(title, initial, hint, onDone) }
-    fun askPin(title: String, sub: String = "", onDone: (String) -> Boolean) { pin = PinAsk(title, sub, onDone) }
-    fun showQr(title: String, url: String, body: String) { qr = QrAsk(title, url, body) }
+    fun ask(title: String, initial: String = "", hint: String = "", onDone: (String) -> Unit) { if (Core.unlocked) keyboard = KeyboardAsk(title, initial, hint, onDone) }
+    fun askPin(title: String, sub: String = "", forgot: Forgot? = null, onDone: (String) -> Boolean) { pin = PinAsk(title, sub, onDone, forgot) }
+    fun showQr(title: String, url: String, body: String) { if (Core.unlocked) qr = QrAsk(title, url, body) }
     val any get() = panel != null || keyboard != null || pin != null || qr != null
 }
 
 data class KeyboardAsk(val title: String, val initial: String, val hint: String, val onDone: (String) -> Unit)
 /** [onDone] returns true when the PIN was right (the pad closes) or false (it shakes and clears). */
-data class PinAsk(val title: String, val sub: String, val onDone: (String) -> Boolean)
+data class PinAsk(val title: String, val sub: String, val onDone: (String) -> Boolean, val forgot: Forgot? = null)
+/** The way in when a PIN is forgotten: the hash of the code shown when it was made (blank when there wasn't one), and what happens once it's typed. */
+data class Forgot(val hash: String, val onRight: () -> Unit)
 data class QrAsk(val title: String, val url: String, val body: String)

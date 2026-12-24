@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.LockReset
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Face
@@ -92,7 +93,7 @@ fun WhoIsListening(fresh: Boolean = false, onDone: () -> Unit) {
                 val cur = Core.profiles.current
                 fun go() { Nav.go(Route.Profiles); onDone() }
                 if (Core.settings.value.parentPinHash.isNotBlank() || !fresh || !cur.locked) guardParent { go() }
-                else Overlays.askPin("${cur.name}'s PIN", "Or set a grown-up PIN in Settings") { pin -> (Pin.hash(pin) == cur.pinHash).also { if (it) go() } }
+                else Overlays.askPin("${cur.name}'s PIN", "Or set a grown-up PIN in Settings", forgotPin(cur) { go() }) { pin -> (Pin.hash(pin) == cur.pinHash).also { if (it) go() } }
             }, icon = Icons.Rounded.Edit, compact = true)
         }
     }
@@ -152,7 +153,7 @@ private fun addProfile() {
 private fun verifyLock(p: Profile, then: () -> Unit) {
     if (!p.locked) { then(); return }
     val parent = Core.settings.value.parentPinHash
-    Overlays.askPin("${p.name}'s PIN", if (parent.isNotBlank()) "Or the grown-up PIN" else "Enter the current PIN") { pin ->
+    Overlays.askPin("${p.name}'s PIN", if (parent.isNotBlank()) "Or the grown-up PIN" else "Enter the current PIN", forgotPin(p, then)) { pin ->
         val h = Pin.hash(pin)
         (h == p.pinHash || (parent.isNotBlank() && h == parent)).also { if (it) then() }
     }
@@ -169,12 +170,19 @@ fun editProfile(p: Profile) {
             val names = listOf("Face", "Star", "Pet", "Rocket", "Football", "Music", "Games", "Flower", "Heart", "Baby")
             Overlays.show(PanelSpec("Picture", ProfileIcons.indices.map { i -> PanelItem(names[i], icon = ProfileIcons[i], selected = p.icon == i) { ps.update(p.id) { it.copy(icon = i) } } }))
         })
-        add(PanelItem(if (p.kids) "Kids profile: on" else "Kids profile: off", "Only plays what you allow", icon = Icons.Rounded.ChildCare) { guardParent { ps.update(p.id) { it.copy(kids = !it.kids) } } })
+        add(PanelItem(if (p.kids) "Kids profile: on" else "Kids profile: off", "Only plays what you allow", icon = Icons.Rounded.ChildCare) { guardParent {
+            val on = !p.kids; val inUse = ps.current.id == p.id
+            // The one in use is turning into a child's: everything that was on belongs to the grown-up who had it.
+            if (on && inUse) leaveProfile()
+            ps.update(p.id) { it.copy(kids = on) }
+            if (on && inUse) { Core.switchProfile(p.id); Overlays.toast("${p.name} is a Kids profile now") }
+        } })
         if (p.kids) add(PanelItem("What ${p.name} can play", "${p.okArtists.size} artists, ${p.okSongs.size} songs, ${p.okLists.size} playlists", icon = Icons.Rounded.LibraryMusic, keepOpen = true) { guardParent { Overlays.show(allowedPanel(p.id)) } })
-        if (p.locked) add(PanelItem("Remove PIN", "Needs the current PIN", icon = Icons.Rounded.LockOpen) { verifyLock(p) { ps.update(p.id) { it.copy(pinHash = "") }; Overlays.toast("PIN removed") } })
+        if (p.locked) add(PanelItem("Remove PIN", "Needs the current PIN", icon = Icons.Rounded.LockOpen) { verifyLock(p) { ps.update(p.id) { it.copy(pinHash = "", pinCodeHash = "") }; Overlays.toast("PIN removed") } })
         else add(PanelItem("Lock with a PIN", "Asked when switching to ${p.name}", icon = Icons.Rounded.Lock) {
-            Overlays.askPin("PIN for ${p.name}", "Four numbers") { a -> ps.update(p.id) { it.copy(pinHash = Pin.hash(a)) }; Overlays.toast("${p.name} locked"); true }
+            newPin("PIN for ${p.name}") { pin, code -> ps.update(p.id) { it.copy(pinHash = pin, pinCodeHash = code) } }
         })
+        if (p.locked) add(PanelItem("New recovery code", "In case the PIN is forgotten. The old code stops working", icon = Icons.Rounded.LockReset) { verifyLock(p) { if (ps.list.value.any { it.id == p.id && it.locked }) { val c = Pin.code(); ps.update(p.id) { it.copy(pinCodeHash = Pin.codeHash(c)) }; showCode(c) } } })
         if (Core.profiles.list.value.size > 1) add(PanelItem("Delete profile", "Removes their songs, playlists and history", icon = Icons.Rounded.Delete, danger = true) {
             Overlays.show(PanelSpec("Delete ${p.name}?", listOf(PanelItem("Delete", "This can't be undone", danger = true) {
                 verifyLock(p) {

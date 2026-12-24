@@ -12,6 +12,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import uk.jj.musictv.MainActivity
+import uk.jj.musictv.core.Idle
 
 /** The player as the TV sees it: next and previous follow Music TV's own queue, not the player's short list. */
 @OptIn(UnstableApi::class)
@@ -21,13 +22,16 @@ class SessionPlayer(p: Player) : ForwardingPlayer(p) {
     override fun isCommandAvailable(command: Int) = command in extra || super.isCommandAvailable(command)
     override fun hasNextMediaItem() = true
     override fun hasPreviousMediaItem() = true
-    override fun seekToNext() = Playback.next()
-    override fun seekToNextMediaItem() = Playback.next()
-    override fun seekToPrevious() = Playback.previous()
-    override fun seekToPreviousMediaItem() = Playback.previous()
-    override fun play() = Playback.resume()
-    override fun pause() = Playback.pause()
-    override fun setPlayWhenReady(playWhenReady: Boolean) { if (playWhenReady) Playback.resume() else Playback.pause() }
+    override fun seekToNext() { Idle.touch(); Playback.next() }
+    override fun seekToNextMediaItem() = seekToNext()
+    override fun seekToPrevious() { Idle.touch(); Playback.previous() }
+    override fun seekToPreviousMediaItem() = seekToPrevious()
+    // Every one of these is somebody there, so it counts as an answer to "Still listening?".
+    override fun play() { Idle.touch(); Playback.resume() }
+    override fun pause() { Idle.touch(); Playback.pause() }
+    override fun setPlayWhenReady(playWhenReady: Boolean) { if (playWhenReady) play() else pause() }
+    /** The TV's own Stop. The song stays loaded, so Play works afterwards from here and from the TV. */
+    override fun stop() { Idle.touch(); Playback.pause() }
 }
 
 /** Keeps the music going after you leave Music TV, and gives the TV's own Now playing card and media keys something to talk to. */
