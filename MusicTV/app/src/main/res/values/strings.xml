@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Music TV</string>
+    <string name="search_hint">Search songs and artists</string>
+</resources>
